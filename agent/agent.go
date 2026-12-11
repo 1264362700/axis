@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -112,8 +113,12 @@ type Agent struct {
 	ctrlMu  sync.Mutex
 	runCtrl *runControl
 
-	// 可选模型列表
-	AvailableModels []string
+	// 可选模型与自定义端点列表
+	AvailableModels     []string
+	defaultBaseURL      string
+	defaultAPIKey       string
+	usingCustomEndpoint bool
+	modelEndpoints      map[string]ModelEndpoint
 
 	// runMu 串行化 Run/RunStream，保护 Messages 和会话切换。
 	runMu sync.Mutex
@@ -402,9 +407,27 @@ func (a *Agent) prepareRunContext(ctx context.Context, input string) {
 	}
 }
 
-func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Attachment, onChunk func(string)) (string, error) {
+func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Attachment, onChunk func(string)) (finalOut string, finalErr error) {
 	runCtx, finishRun := a.beginRun(ctx)
 	defer finishRun()
+
+	defer func() {
+		if r := recover(); r != nil {
+			stack := string(debug.Stack())
+			if len(stack) > 1200 {
+				stack = stack[:1200]
+			}
+			log.Error("Agent 主循环捕获 panic，已拦截并交由模型诊断", "recover", r, "stack", stack)
+			if runCtx.Err() != nil {
+				finalOut = ""
+				finalErr = a.wrapInterruptError(runCtx.Err())
+				return
+			}
+			diagOut := a.recoverWithModelDiagnosis(runCtx, fmt.Sprintf("%v", r), onChunk)
+			finalOut = diagOut
+			finalErr = nil
+		}
+	}()
 
 	userContent := input
 	if a.EnableFileMentions {
@@ -632,6 +655,28 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 	return "", fmt.Errorf("超出循环次数上限: %d次", a.MaxStep)
 }
 
+// recoverWithModelDiagnosis 在主循环意外 panic 被拦截后，交由模型分析能否完成并向用户如实说明原因（绝不向用户输出 panic 堆栈）。
+func (a *Agent) recoverWithModelDiagnosis(ctx context.Context, detail string, onChunk func(string)) string {
+	a.Messages = append(a.Messages, Message{
+		Role:    "system",
+		Message: fmt.Sprintf("【系统异常恢复】上一步执行触发了内部异常（已安全拦截，未向用户输出 panic）：%s。请不要调用工具，直接分析该异常对当前任务的影响：如果换个方式或参数可以继续完成，请说明建议方案；如果当前确实无法完成，请如实向用户说明原因与限制。", detail),
+	})
+	_ = a.saveMessages()
+
+	reply, err := a.sendMessageStream(ctx, onChunk)
+	if err == nil && reply != nil && strings.TrimSpace(reply.Message) != "" {
+		reply.ToolCalls = nil
+		a.Messages = append(a.Messages, *reply)
+		_ = a.saveMessages()
+		return reply.Message
+	}
+	fallback := "当前操作触发了内部异常，系统已安全拦截。该步骤暂时无法直接完成，请检查输入参数或运行环境后重试。"
+	if onChunk != nil {
+		onChunk(fallback)
+	}
+	return fallback
+}
+
 func toolCallFingerprint(calls []ToolCall) string {
 	if len(calls) == 0 {
 		return ""
@@ -680,8 +725,9 @@ func NewAgent() *Agent {
 	if systemPrompt == "" {
 		systemPrompt = ComposeSystemPrompt(cwd)
 	}
-	model := strings.TrimSpace(os.Getenv("MODEL"))
-	models := parseAvailableModels(model, os.Getenv("MODELS"))
+	model, models := parseAvailableModels(os.Getenv("MODEL"), os.Getenv("MODELS"))
+	baseURL := strings.TrimRight(os.Getenv("BASE_URL"), "/")
+	apiKey := os.Getenv("API_KEY")
 	tokenBudget, _ := strconv.ParseInt(os.Getenv("TOKEN_BUDGET"), 10, 64)
 	if tokenBudget < 0 {
 		tokenBudget = 0
@@ -690,8 +736,11 @@ func NewAgent() *Agent {
 		SystemPrompt:       systemPrompt,
 		Model:              model,
 		AvailableModels:    models,
-		ApiKey:             os.Getenv("API_KEY"),
-		BaseUrl:            strings.TrimRight(os.Getenv("BASE_URL"), "/"),
+		ApiKey:             apiKey,
+		BaseUrl:            baseURL,
+		defaultBaseURL:     baseURL,
+		defaultAPIKey:      apiKey,
+		modelEndpoints:     make(map[string]ModelEndpoint),
 		MaxStep:            maxStep,
 		MaxHistory:         20,
 		MaxContextTokens:   24000,
@@ -715,26 +764,6 @@ func NewAgent() *Agent {
 		EnableMemory: false,
 		Metrics:      NewMetrics(),
 	}
-}
-
-func parseAvailableModels(primary, envList string) []string {
-	seen := make(map[string]bool)
-	var out []string
-	add := func(m string) {
-		m = strings.TrimSpace(m)
-		if m != "" && !seen[m] {
-			seen[m] = true
-			out = append(out, m)
-		}
-	}
-	add(primary)
-	for _, item := range strings.Split(envList, ",") {
-		add(item)
-	}
-	for _, preset := range []string{"gpt-4o", "gpt-4o-mini", "claude-3-5-sonnet-latest", "deepseek-chat", "deepseek-reasoner"} {
-		add(preset)
-	}
-	return out
 }
 
 // SetPermissionMode 切换权限模式（readonly / ask / auto）。
@@ -841,37 +870,6 @@ func (a *Agent) RollbackToUserTurn(turnIndex int) (string, error) {
 	a.Messages = append([]Message{}, a.Messages[:targetIdx]...)
 	_ = a.saveMessages()
 	return rolledText, nil
-}
-
-// SetModel 运行时切换推理模型（自动加入可选列表）。
-func (a *Agent) SetModel(model string) error {
-	model = strings.TrimSpace(model)
-	if model == "" {
-		return fmt.Errorf("模型名称不能为空")
-	}
-	a.runMu.Lock()
-	defer a.runMu.Unlock()
-	a.Model = model
-	found := false
-	for _, m := range a.AvailableModels {
-		if m == model {
-			found = true
-			break
-		}
-	}
-	if !found {
-		a.AvailableModels = append([]string{model}, a.AvailableModels...)
-	}
-	return nil
-}
-
-// GetModels 返回可用模型列表副本。
-func (a *Agent) GetModels() []string {
-	a.runMu.Lock()
-	defer a.runMu.Unlock()
-	out := make([]string, len(a.AvailableModels))
-	copy(out, a.AvailableModels)
-	return out
 }
 
 // EstimateContextTokens 返回当前上下文的近似 Token 数。

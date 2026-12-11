@@ -1,11 +1,13 @@
 package agent
 
 import (
+	"agent/tool"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -218,6 +220,7 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 
 	var result string
 	var execErr error
+	var panicked bool
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
 			backoff := time.Duration(attempt) * 200 * time.Millisecond
@@ -239,11 +242,11 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 		if !isSubAgent {
 			execCtx, perCancel = context.WithTimeout(ctx, singleTimeout)
 		}
-		result, execErr = t.Execute(execCtx, args)
+		result, execErr, panicked = safeExecuteTool(t, execCtx, args)
 		if perCancel != nil {
 			perCancel()
 		}
-		if execErr == nil {
+		if panicked || execErr == nil {
 			break
 		}
 		if attempt+1 >= maxAttempts || ctx.Err() != nil || !isTransientToolError(execErr) {
@@ -253,13 +256,22 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 	elapsed := time.Since(start)
 	a.Metrics.RecordTool(name, elapsed, execErr)
 
+	if panicked {
+		emit("error", "工具内部异常（已拦截并交由模型分析）")
+		return Message{
+			Role:       "tool",
+			ToolCallID: c.ID,
+			Message:    fmt.Sprintf("工具执行发生内部异常（已安全拦截，未向用户输出 panic）：plugin=%s, detail=%v。请分析原因：若可通过调整参数、拆分步骤或换用其他工具解决，请立即纠错重试；若当前环境或能力确实无法完成，请停止重试并如实向用户说明原因与限制。", name, execErr),
+		}
+	}
+
 	if execErr != nil {
 		log.Error("插件执行失败", "plugin", name, "err", execErr)
 		emit("error", execErr.Error())
 		return Message{
 			Role:       "tool",
 			ToolCallID: c.ID,
-			Message:    fmt.Sprintf("插件执行失败, plugin: %s, reason: %s", name, execErr),
+			Message:    fmt.Sprintf("插件执行失败, plugin: %s, reason: %s。请分析原因并尝试纠错；若确实无法完成，请如实向用户说明原因。", name, execErr),
 		}
 	}
 
@@ -270,6 +282,23 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 		ToolCallID: c.ID,
 		Message:    fitToolResult(name, result),
 	}
+}
+
+// safeExecuteTool 在独立 panic 隔离边界内执行工具，防止 panic 直接暴露给用户或击穿主进程。
+func safeExecuteTool(t tool.Tool, ctx context.Context, args string) (result string, err error, panicked bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			panicked = true
+			stack := string(debug.Stack())
+			if len(stack) > 1000 {
+				stack = stack[:1000]
+			}
+			log.Error("工具执行触发 panic，已安全拦截", "tool", t.Definition().Name, "recover", r, "stack", stack)
+			err = fmt.Errorf("内部运行异常: %v", r)
+		}
+	}()
+	result, err = t.Execute(ctx, args)
+	return result, err, false
 }
 
 // isTransientToolError 判断工具错误是否属于可安全重试的瞬态网络/IO 故障（取消或超时不重试）。
