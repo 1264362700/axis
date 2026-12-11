@@ -2,9 +2,11 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,6 +16,8 @@ import (
 const (
 	// toolTimeout 单个工具调用轮次的最长执行时间。
 	toolTimeout = 5 * time.Minute
+	// defaultSingleToolTimeout 单个非子智能体工具的默认独立超时。
+	defaultSingleToolTimeout = 60 * time.Second
 	// maxToolResultBytes 写入上下文的工具返回值最大字节数，避免单次输出撑爆窗口。
 	maxToolResultBytes = 16000
 )
@@ -198,10 +202,54 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 		}
 	}
 
-	// 3. 带 ctx 执行，确保超时或取消能真正向下传播
+	// 3. 带独立超时与安全重试执行（仅 L0 只读工具在瞬态错误时重试；SubAgentTool 保留自身 180s 超时）
+	_, isSubAgent := t.(*SubAgentTool)
+	singleTimeout := a.ToolTimeout
+	if singleTimeout <= 0 {
+		singleTimeout = defaultSingleToolTimeout
+	}
+	maxAttempts := 1
+	if dec.Tier == RiskL0Safe && a.ToolMaxRetries > 0 {
+		maxAttempts += a.ToolMaxRetries
+	}
+
 	start := time.Now()
 	emit("start", "")
-	result, execErr := t.Execute(ctx, args)
+
+	var result string
+	var execErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			backoff := time.Duration(attempt) * 200 * time.Millisecond
+			log.Warn("只读工具瞬态失败，准备重试", "plugin", name, "attempt", attempt+1, "err", execErr)
+			select {
+			case <-ctx.Done():
+				execErr = ctx.Err()
+				break
+			case <-time.After(backoff):
+			}
+			if ctx.Err() != nil {
+				execErr = ctx.Err()
+				break
+			}
+		}
+
+		execCtx := ctx
+		var perCancel context.CancelFunc
+		if !isSubAgent {
+			execCtx, perCancel = context.WithTimeout(ctx, singleTimeout)
+		}
+		result, execErr = t.Execute(execCtx, args)
+		if perCancel != nil {
+			perCancel()
+		}
+		if execErr == nil {
+			break
+		}
+		if attempt+1 >= maxAttempts || ctx.Err() != nil || !isTransientToolError(execErr) {
+			break
+		}
+	}
 	elapsed := time.Since(start)
 	a.Metrics.RecordTool(name, elapsed, execErr)
 
@@ -222,6 +270,27 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 		ToolCallID: c.ID,
 		Message:    fitToolResult(name, result),
 	}
+}
+
+// isTransientToolError 判断工具错误是否属于可安全重试的瞬态网络/IO 故障（取消或超时不重试）。
+func isTransientToolError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	transientMarkers := []string{
+		"timeout", "temporary", "connection reset", "broken pipe",
+		"eof", "502", "503", "504", "429", "too many requests",
+	}
+	for _, m := range transientMarkers {
+		if strings.Contains(low, m) {
+			return true
+		}
+	}
+	return false
 }
 
 // fitToolResult 工具结果超长时自动落盘临时文件，上下文只保留摘要与文件路径，

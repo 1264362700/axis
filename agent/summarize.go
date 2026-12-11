@@ -148,30 +148,8 @@ func (a *Agent) TrimWithSummary(ctx context.Context) error {
 	if difference < 2 {
 		return nil
 	}
-	// 找到安全的切分点（在 user 消息处切分，避免破坏 tool_calls 配对）
-	startIdxR := difference
-	startIdxL := startIdxR - 1
-	outIdx := -1
-	for startIdxL >= 1 || startIdxR < len(a.Messages) {
-		if startIdxL >= 1 {
-			if a.Messages[startIdxL].Role == "user" {
-				outIdx = startIdxL
-				break
-			}
-			startIdxL--
-		}
-		if startIdxR < len(a.Messages) {
-			if a.Messages[startIdxR].Role == "user" {
-				outIdx = startIdxR
-				break
-			}
-			startIdxR++
-		}
-	}
-
-	if outIdx == -1 {
-		// 找不到安全切分点，退化为直接修剪
-		a.Messages = append([]Message{a.Messages[0]}, a.Messages[difference:]...)
+	outIdx := findSafeSplitIndex(a.Messages, difference)
+	if outIdx <= 1 || outIdx >= len(a.Messages) {
 		return nil
 	}
 
@@ -210,4 +188,46 @@ func (a *Agent) TrimWithSummary(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// findSafeSplitIndex 在 target 附近寻找安全的上下文切分点（>=2），
+// 优先 user 边界，其次 assistant 边界，最后跳过所有 tool 消息以避免留下孤儿 tool 响应。
+func findSafeSplitIndex(msgs []Message, target int) int {
+	n := len(msgs)
+	if n <= 2 {
+		return -1
+	}
+	if target < 2 {
+		target = 2
+	}
+	if target >= n {
+		target = n - 1
+	}
+
+	for _, wantRole := range []string{"user", "assistant"} {
+		l, r := target, target+1
+		for l >= 2 || r < n {
+			if l >= 2 {
+				if msgs[l].Role == wantRole {
+					return l
+				}
+				l--
+			}
+			if r < n {
+				if msgs[r].Role == wantRole {
+					return r
+				}
+				r++
+			}
+		}
+	}
+
+	idx := target
+	for idx < n && msgs[idx].Role == "tool" {
+		idx++
+	}
+	if idx >= n {
+		return -1
+	}
+	return idx
 }

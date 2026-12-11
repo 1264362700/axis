@@ -54,6 +54,11 @@ type Agent struct {
 	// tokensUsed 当前会话已消耗 token 数（NewSession/SwitchSession 时清零）。
 	tokensUsed int64
 
+	// ToolTimeout 单工具默认超时（<=0 时回退默认 60s；SubAgentTool 使用自身 180s 超时）。
+	ToolTimeout time.Duration `json:"-"`
+	// ToolMaxRetries 只读工具（L0_SAFE）瞬态失败最大重试次数。
+	ToolMaxRetries int `json:"tool_max_retries,omitempty"`
+
 	// OnToolConfirm 如果不为空，在执行高风险工具前会被调用（阻塞直到人工决定）。
 	// 返回 approved=false 表示本次不执行，工具结果会写“被拒绝”，模型据此调整。
 	OnToolConfirm func(call ToolCall) (approved bool, reason string)
@@ -470,6 +475,15 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 			extendBudget(n)
 		}
 
+		// 循环内动态上下文压缩：单轮长工具链超过 MaxContextTokens 时自动压缩历史，防止撑爆窗口
+		if a.MaxContextTokens > 0 && estimateMessagesTokens(a.Messages) > a.MaxContextTokens {
+			if err := a.TrimWithSummary(runCtx); err != nil {
+				log.Warn("循环内摘要压缩失败，回退普通修剪", "err", err)
+				a.trimMessage()
+			}
+			_ = a.saveMessages()
+		}
+
 		a.setRunPhase(RunPhaseThinking, i+1, maxSteps, nil)
 		stepCtx, finishStep := a.beginStep(runCtx)
 		stepStreamed := false
@@ -684,6 +698,8 @@ func NewAgent() *Agent {
 		WorkDir:            cwd,
 		EnableFileMentions: true,
 		TokenBudget:        tokenBudget,
+		ToolTimeout:        60 * time.Second,
+		ToolMaxRetries:     1,
 		PermissionMode:     PermissionAsk,
 		sessionAllowed:     make(map[string]bool),
 		Messages: []Message{

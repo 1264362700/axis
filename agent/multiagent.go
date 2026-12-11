@@ -78,6 +78,9 @@ func (s *SubAgentTool) Execute(ctx context.Context, argument string) (string, er
 
 	answer, err := child.Run(subCtx, args.Task)
 	if err != nil {
+		if IsInterrupted(err) {
+			return "", err
+		}
 		log.Error("子 Agent 执行失败", "agent", s.Name, "err", err)
 		return "", fmt.Errorf("子智能体 %s 执行失败: %w", s.Name, err)
 	}
@@ -105,25 +108,41 @@ func (a *Agent) newChildAgentWithConfig(systemPrompt string, allowedTools []stri
 		}
 	}
 
+	allowedCopy := a.GetSessionAllowed()
+	sessionAllowMap := make(map[string]bool, len(allowedCopy))
+	for _, k := range allowedCopy {
+		sessionAllowMap[k] = true
+	}
+
 	child := &Agent{
-		SystemPrompt: systemPrompt,
-		Model:        a.Model,
-		BaseUrl:      a.BaseUrl,
-		ApiKey:       a.ApiKey,
-		MaxStep:      subAgentMaxStep,
-		MaxHistory:   a.MaxHistory,
+		SystemPrompt:             systemPrompt,
+		Model:                    a.Model,
+		BaseUrl:                  a.BaseUrl,
+		ApiKey:                   a.ApiKey,
+		MaxStep:                  subAgentMaxStep,
+		MaxHistory:               a.MaxHistory,
+		MaxContextTokens:         a.MaxContextTokens,
+		Profile:                  a.Profile,
+		WorkDir:                  a.WorkDir,
+		AuditLogPath:             a.AuditLogPath,
+		EnableFileMentions:       a.EnableFileMentions,
+		ToolTimeout:              a.ToolTimeout,
+		ToolMaxRetries:           a.ToolMaxRetries,
+		PermissionMode:           a.GetPermissionMode(),
+		sessionAllowed:           sessionAllowMap,
 		Messages: []Message{
 			{
 				Role:    "system",
 				Message: systemPrompt,
 			},
 		},
-		Client:        a.Client,
-		registry:      tool.NewToolRegistry(),
-		Metrics:       a.Metrics,
-		OnToolConfirm: a.OnToolConfirm,
-		OnToolEvent:   a.OnToolEvent,
-		riskyTools:    a.riskyTools,
+		Client:                   a.Client,
+		registry:                 tool.NewToolRegistry(),
+		Metrics:                  a.Metrics,
+		OnToolConfirm:            a.OnToolConfirm,
+		OnToolConfirmWithContext: a.OnToolConfirmWithContext,
+		OnToolEvent:              a.OnToolEvent,
+		riskyTools:               a.riskyTools,
 	}
 
 	// 只复制允许的普通插件（绝不复制 SubAgentTool 防递归）
