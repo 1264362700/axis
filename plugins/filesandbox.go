@@ -13,8 +13,9 @@ import (
 // FileSandbox 提供受限的文件系统访问。
 // 支持多个允许根目录（AllowedRoots），所有操作必须落在任一根目录内。
 type FileSandbox struct {
-	WorkDir     string    // 相对路径解析基准（空则用 cwd）
-	AllowedRoots []string  // 权限边界；为空时从 WorkDir/cwd 派生单根
+	WorkDir      string       // 相对路径解析基准（空则用 cwd）
+	AllowedRoots []string     // 权限边界；为空时从 WorkDir/cwd 派生单根
+	History      *FileHistory // 文件写入快照历史，支持一键 /undo 回滚
 }
 
 const maxFileSize = 100 * 1024 // 默认单次读取上限 100KB
@@ -406,6 +407,8 @@ func (w *WriteFile) Execute(ctx context.Context, argument string) (string, error
 		return "", fmt.Errorf("创建目录失败: %w", err)
 	}
 
+	w.History.RecordBeforeWrite(path)
+
 	flag := os.O_CREATE | os.O_TRUNC | os.O_WRONLY
 	if args.Append {
 		flag = os.O_CREATE | os.O_APPEND | os.O_WRONLY
@@ -457,11 +460,19 @@ type EditFile struct {
 	*FileSandbox
 }
 
+// EditOp 描述单次字符串替换操作。
+type EditOp struct {
+	OldStr     string `json:"old_str"`
+	NewStr     string `json:"new_str"`
+	ReplaceAll bool   `json:"replace_all,omitempty"`
+}
+
 type EditFileArgs struct {
-	Path        string `json:"path"`
-	OldStr      string `json:"old_str"`
-	NewStr      string `json:"new_str"`
-	ReplaceAll  bool   `json:"replace_all,omitempty"`
+	Path       string   `json:"path"`
+	OldStr     string   `json:"old_str,omitempty"`
+	NewStr     string   `json:"new_str,omitempty"`
+	ReplaceAll bool     `json:"replace_all,omitempty"`
+	Edits      []EditOp `json:"edits,omitempty"`
 }
 
 func (e *EditFile) Execute(ctx context.Context, argument string) (string, error) {
@@ -471,6 +482,16 @@ func (e *EditFile) Execute(ctx context.Context, argument string) (string, error)
 	}
 	if args.Path == "" {
 		return "", fmt.Errorf("path 不能为空")
+	}
+
+	ops := args.Edits
+	if len(ops) == 0 {
+		ops = []EditOp{{OldStr: args.OldStr, NewStr: args.NewStr, ReplaceAll: args.ReplaceAll}}
+	}
+	for i, op := range ops {
+		if op.OldStr == "" {
+			return "", fmt.Errorf("第 %d 处编辑的 old_str 不能为空", i+1)
+		}
 	}
 
 	path, err := e.validatePath(args.Path)
@@ -494,43 +515,45 @@ func (e *EditFile) Execute(ctx context.Context, argument string) (string, error)
 		return "", fmt.Errorf("读取文件失败: %w", err)
 	}
 
-	if args.OldStr == "" {
-		return "", fmt.Errorf("old_str 不能为空")
-	}
+	origText := string(content)
+	curText := origText
+	totalReplaced := 0
 
-	text := string(content)
-	count := strings.Count(text, args.OldStr)
-	if count == 0 {
-		return "", fmt.Errorf("未找到匹配内容，请先用 read_file 核对精确行内容")
-	}
-	if !args.ReplaceAll && count > 1 {
-		var lineNums []string
-		pos := 0
-		for {
-			idx := strings.Index(text[pos:], args.OldStr)
-			if idx < 0 {
-				break
-			}
-			lineNo := strings.Count(text[:pos+idx], "\n") + 1
-			lineNums = append(lineNums, fmt.Sprintf("%d", lineNo))
-			pos += idx + len(args.OldStr)
+	// 原子校验并依次在内存中应用全部 edits，任一失败绝不写入磁盘
+	for i, op := range ops {
+		count := strings.Count(curText, op.OldStr)
+		if count == 0 {
+			return "", fmt.Errorf("第 %d 处编辑未找到匹配内容，请先用 read_file 核对精确行内容", i+1)
 		}
-		return "", fmt.Errorf("找到 %d 处匹配（行号: %s），请补充更多上下文使 old_str 唯一，或设置 replace_all=true", count, strings.Join(lineNums, ", "))
+		if !op.ReplaceAll && count > 1 {
+			var lineNums []string
+			pos := 0
+			for {
+				idx := strings.Index(curText[pos:], op.OldStr)
+				if idx < 0 {
+					break
+				}
+				lineNo := strings.Count(curText[:pos+idx], "\n") + 1
+				lineNums = append(lineNums, fmt.Sprintf("%d", lineNo))
+				pos += idx + len(op.OldStr)
+			}
+			return "", fmt.Errorf("第 %d 处编辑找到 %d 处匹配（行号: %s），请补充更多上下文使 old_str 唯一，或设置 replace_all=true", i+1, count, strings.Join(lineNums, ", "))
+		}
+		if op.ReplaceAll {
+			curText = strings.ReplaceAll(curText, op.OldStr, op.NewStr)
+		} else {
+			curText = strings.Replace(curText, op.OldStr, op.NewStr, 1)
+		}
+		totalReplaced += count
 	}
 
-	var replaced string
-	if args.ReplaceAll {
-		replaced = strings.ReplaceAll(text, args.OldStr, args.NewStr)
-	} else {
-		replaced = strings.Replace(text, args.OldStr, args.NewStr, 1)
-	}
-
-	if err := os.WriteFile(path, []byte(replaced), 0o644); err != nil {
+	e.History.RecordBeforeWrite(path)
+	if err := os.WriteFile(path, []byte(curText), 0o644); err != nil {
 		return "", fmt.Errorf("写入文件失败: %w", err)
 	}
 
-	diffText := buildUnifiedDiff(args.Path, text, replaced)
-	return fmt.Sprintf("编辑文件 %s 成功（替换 %d 处）\n```diff\n%s```", args.Path, count, diffText), nil
+	diffText := buildUnifiedDiff(args.Path, origText, curText)
+	return fmt.Sprintf("编辑文件 %s 成功（共 %d 处变更）\n```diff\n%s```", args.Path, totalReplaced, diffText), nil
 }
 
 // buildUnifiedDiff 生成精简的 Unified Diff 片段（含上下 2 行上下文）。
@@ -584,7 +607,7 @@ func buildUnifiedDiff(relPath, before, after string) string {
 func (e *EditFile) Definition() tool.ToolDefinition {
 	return tool.ToolDefinition{
 		Name:        "edit_file",
-		Description: "在工作区内按字符串替换编辑文件（替换首处或全部）。",
+		Description: "在工作区内按字符串替换编辑文件（支持单处 old_str/new_str 或批量原子 edits 数组）。多处匹配且未设 replace_all 时会报错并提示行号，修改后返回 Unified Diff。",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -594,18 +617,31 @@ func (e *EditFile) Definition() tool.ToolDefinition {
 				},
 				"old_str": map[string]any{
 					"type":        "string",
-					"description": "要替换的旧字符串",
+					"description": "单处编辑：要替换的旧字符串（需唯一匹配）",
 				},
 				"new_str": map[string]any{
 					"type":        "string",
-					"description": "新字符串",
+					"description": "单处编辑：新字符串",
 				},
 				"replace_all": map[string]any{
 					"type":        "boolean",
-					"description": "是否替换全部匹配，默认只替换首处",
+					"description": "单处编辑：是否替换全部匹配，默认 false",
+				},
+				"edits": map[string]any{
+					"type":        "array",
+					"description": "可选：批量原子编辑列表，全部校验通过后一次性写入",
+					"items": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"old_str":     map[string]any{"type": "string"},
+							"new_str":     map[string]any{"type": "string"},
+							"replace_all": map[string]any{"type": "boolean"},
+						},
+						"required": []string{"old_str", "new_str"},
+					},
 				},
 			},
-			"required": []string{"path", "old_str", "new_str"},
+			"required": []string{"path"},
 		},
 	}
 }
@@ -641,6 +677,7 @@ func (d *DeleteFile) Execute(ctx context.Context, argument string) (string, erro
 		return "", fmt.Errorf("路径是目录，请使用 rm_dir 或先清空目录")
 	}
 
+	d.History.RecordBeforeWrite(path)
 	if err := os.Remove(path); err != nil {
 		return "", fmt.Errorf("删除文件失败: %w", err)
 	}
@@ -723,12 +760,12 @@ func (m *Mkdir) Definition() tool.ToolDefinition {
 	}
 }
 
-// NewFileSandbox 创建带工作目录的沙箱（保留向后兼容）
+// NewFileSandbox 创建带工作目录与快照历史的沙箱（保留向后兼容）
 func NewFileSandbox(workDir string) *FileSandbox {
-	return &FileSandbox{WorkDir: workDir}
+	return &FileSandbox{WorkDir: workDir, History: NewFileHistory()}
 }
 
 // NewFileSandboxWithRoots 创建指定多个允许根目录的沙箱
 func NewFileSandboxWithRoots(roots ...string) *FileSandbox {
-	return &FileSandbox{AllowedRoots: roots}
+	return &FileSandbox{AllowedRoots: roots, History: NewFileHistory()}
 }

@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"time"
+	"unicode"
 )
 
 type RunCommand struct {
@@ -23,7 +24,8 @@ type RunCommand struct {
 
 type RunCommandArgs struct {
 	Command string `json:"command"`
-	Args    string `json:"args,omitempty"` // 可选参数，空格分隔
+	Args    string `json:"args,omitempty"` // 可选参数，支持单双引号与转义
+	Cwd     string `json:"cwd,omitempty"`  // 可选子目录（相对于工作区根目录）
 }
 
 func NewRunCommand(workDir string) *RunCommand {
@@ -55,9 +57,7 @@ var shellCommands = map[string]bool{
 }
 
 func (r *RunCommand) isAllowed(cmd string) bool {
-	// 提取命令名（去路径）
 	base := filepath.Base(cmd)
-	// 去除 .exe 后缀
 	base = strings.TrimSuffix(base, ".exe")
 	if !r.AllowShell && shellCommands[strings.ToLower(base)] {
 		return false
@@ -71,6 +71,61 @@ func (r *RunCommand) isAllowed(cmd string) bool {
 		return true
 	}
 	return false
+}
+
+// splitCommandArgs 解析命令行参数字符串，正确处理单引号、双引号与反斜杠转义。
+func splitCommandArgs(s string) ([]string, error) {
+	var args []string
+	var cur strings.Builder
+	inToken := false
+	var quote rune
+
+	runes := []rune(s)
+	for i := 0; i < len(runes); i++ {
+		ch := runes[i]
+		if quote != 0 {
+			if ch == '\\' && quote == '"' && i+1 < len(runes) {
+				next := runes[i+1]
+				if next == '"' || next == '\\' {
+					cur.WriteRune(next)
+					i++
+					continue
+				}
+			}
+			if ch == quote {
+				quote = 0
+			} else {
+				cur.WriteRune(ch)
+			}
+			continue
+		}
+
+		switch {
+		case unicode.IsSpace(ch):
+			if inToken {
+				args = append(args, cur.String())
+				cur.Reset()
+				inToken = false
+			}
+		case ch == '\'' || ch == '"':
+			quote = ch
+			inToken = true
+		case ch == '\\' && i+1 < len(runes):
+			inToken = true
+			i++
+			cur.WriteRune(runes[i])
+		default:
+			inToken = true
+			cur.WriteRune(ch)
+		}
+	}
+	if quote != 0 {
+		return nil, fmt.Errorf("命令参数存在未闭合的引号 %c", quote)
+	}
+	if inToken {
+		args = append(args, cur.String())
+	}
+	return args, nil
 }
 
 func (r *RunCommand) Execute(ctx context.Context, argument string) (string, error) {
@@ -94,12 +149,26 @@ func (r *RunCommand) Execute(ctx context.Context, argument string) (string, erro
 			workDir = "."
 		}
 	}
+	if strings.TrimSpace(args.Cwd) != "" {
+		sb := NewFileSandbox(workDir)
+		subDir, err := sb.ValidatePath(args.Cwd)
+		if err != nil {
+			return "", fmt.Errorf("cwd 非法: %w", err)
+		}
+		info, err := os.Stat(subDir)
+		if err != nil || !info.IsDir() {
+			return "", fmt.Errorf("cwd 不是有效目录: %s", args.Cwd)
+		}
+		workDir = subDir
+	}
 
-	// 构建完整命令
 	var cmdArgs []string
-	if args.Args != "" {
-		// 简单按空格分割，不处理引号（够用）
-		cmdArgs = strings.Fields(args.Args)
+	if strings.TrimSpace(args.Args) != "" {
+		var err error
+		cmdArgs, err = splitCommandArgs(args.Args)
+		if err != nil {
+			return "", err
+		}
 	}
 
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(r.TimeoutSec)*time.Second)
@@ -109,33 +178,35 @@ func (r *RunCommand) Execute(ctx context.Context, argument string) (string, erro
 	cmd.Dir = workDir
 
 	output, err := cmd.CombinedOutput()
-	if err != nil {
-		// 即使有错误也返回输出
-		return fmt.Sprintf("命令执行失败 (退出码非0): %v\n输出:\n%s", err, string(output)), nil
-	}
-
 	outStr := string(output)
-	if len(outStr) > r.MaxOutput {
+	if r.MaxOutput > 0 && len(outStr) > r.MaxOutput {
 		outStr = outStr[:r.MaxOutput] + fmt.Sprintf("\n... [输出过长，已截断至 %d 字符]", r.MaxOutput)
 	}
 
+	if err != nil {
+		return fmt.Sprintf("命令执行失败 (退出码非0): %v\n工作目录: %s\n输出:\n%s", err, workDir, outStr), nil
+	}
 	return fmt.Sprintf("命令: %s %s\n工作目录: %s\n输出:\n%s", args.Command, args.Args, workDir, outStr), nil
 }
 
 func (r *RunCommand) Definition() tool.ToolDefinition {
 	return tool.ToolDefinition{
 		Name:        "run_command",
-		Description: "在受控环境中执行白名单内的终端命令。支持 git、go、npm、docker、grep 等常用开发工具。不允许执行 rm、sudo、chmod 等危险命令。工作目录限制在项目根目录。",
+		Description: "在受控工作区中执行白名单开发命令（支持 git、go、npm、grep 等）。args 支持单双引号与空格参数，可选 cwd 指定工作子目录。",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"command": map[string]any{
 					"type":        "string",
-					"description": "要执行的命令（必须在白名单内），如 git、go、grep、ls",
+					"description": "要执行的命令（必须在白名单内），如 git、go、npm",
 				},
 				"args": map[string]any{
 					"type":        "string",
-					"description": "命令参数，空格分隔，如 'status' 或 'test ./...'",
+					"description": "命令参数（支持引号），如 'test -run \"TestFoo\" ./...' 或 'commit -m \"fix\"'",
+				},
+				"cwd": map[string]any{
+					"type":        "string",
+					"description": "可选：相对于工作区根目录的子目录，如 'agent' 或 'cmd/web'",
 				},
 			},
 			"required": []string{"command"},

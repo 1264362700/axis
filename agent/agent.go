@@ -38,10 +38,12 @@ type Agent struct {
 	Messages         []Message `json:"messages"`
 	Client           *http.Client
 	registry         *tool.Registry
-	MaxStep          int64        `json:"max_step"`
-	MaxHistory       int          `json:"max_history"`
-	MaxContextTokens int          `json:"max_context_tokens"`
-	MemoryStore      *MemoryStore `json:"-"`
+	MaxStep            int64        `json:"max_step"`
+	MaxHistory         int          `json:"max_history"`
+	MaxContextTokens   int          `json:"max_context_tokens"`
+	WorkDir            string       `json:"work_dir,omitempty"`
+	EnableFileMentions bool         `json:"enable_file_mentions"`
+	MemoryStore        *MemoryStore `json:"-"`
 	CurrentSession   *Session     `json:"-"`
 	EnableMemory     bool         `json:"enable_memory"`
 	RAGStore         *RAGStore    `json:"-"`
@@ -71,6 +73,9 @@ type Agent struct {
 
 	// OnStepsUpdate 任务步骤清单更新时回调，供 UI 展示 Live Task Checklist。
 	OnStepsUpdate func(steps []TaskStep)
+
+	// UndoLastFileChange 撤销最近一次磁盘文件改动（由 bootstrap 绑定到 FileSandbox.History）。
+	UndoLastFileChange func() (string, error)
 
 	// 任务步骤清单
 	stepsMu      sync.RWMutex
@@ -379,9 +384,13 @@ func (a *Agent) prepareRunContext(ctx context.Context, input string) {
 }
 
 func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Attachment, onChunk func(string)) (string, error) {
+	userContent := input
+	if a.EnableFileMentions {
+		userContent = ExpandFileMentions(a.WorkDir, input)
+	}
 	a.Messages = append(a.Messages, Message{
 		Role:        "user",
-		Message:     input,
+		Message:     userContent,
 		Attachments: attachments,
 	})
 	_ = a.saveMessages()
@@ -389,9 +398,13 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 	injectQueued := func() int {
 		queued := a.DrainQueuedInputs()
 		for _, q := range queued {
+			qMsg := q.Message
+			if a.EnableFileMentions {
+				qMsg = ExpandFileMentions(a.WorkDir, qMsg)
+			}
 			a.Messages = append(a.Messages, Message{
 				Role:        "user",
-				Message:     q.Message,
+				Message:     qMsg,
 				Attachments: q.Attachments,
 			})
 			if a.OnInputInjected != nil {
@@ -407,9 +420,12 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 	var full strings.Builder
 	maxSteps := int(a.MaxStep)
 	if maxSteps <= 0 {
-		maxSteps = 10
+		maxSteps = 25
 	}
 	hardCap := maxSteps * 2
+	lastFP := ""
+	repeatCount := 0
+
 	for i := 0; i < maxSteps; i++ {
 		if a.TokenBudget > 0 && a.tokensUsed >= a.TokenBudget {
 			return "", fmt.Errorf("会话 token 预算已用尽（预算 %d，已用 %d），请调大 TOKEN_BUDGET 或精简上下文", a.TokenBudget, a.tokensUsed)
@@ -428,6 +444,8 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 		a.Messages = append(a.Messages, *reply)
 		_ = a.saveMessages()
 		if len(reply.ToolCalls) == 0 {
+			repeatCount = 0
+			lastFP = ""
 			if n := injectQueued(); n > 0 && maxSteps < hardCap {
 				maxSteps += n
 				if maxSteps > hardCap {
@@ -443,6 +461,24 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 		log.Warn("大模型决定调用工具", "step", i+1, "count", len(reply.ToolCalls))
 		toolResults := a.executeTools(ctx, reply.ToolCalls)
 		a.Messages = append(a.Messages, toolResults...)
+
+		// Doom Loop 检测：连续 3 轮完全相同的工具调用指纹时注入纠偏提示
+		fp := toolCallFingerprint(reply.ToolCalls)
+		if fp == lastFP && fp != "" {
+			repeatCount++
+		} else {
+			lastFP = fp
+			repeatCount = 1
+		}
+		if repeatCount >= 3 {
+			log.Warn("检测到连续重复工具调用，注入纠偏提示", "fingerprint", fp)
+			a.Messages = append(a.Messages, Message{
+				Role:    "system",
+				Message: "【系统纠偏】你已连续 3 轮执行完全相同的工具调用。请停止重复操作，更换排查思路、调整参数，或直接向用户说明当前遇到的阻塞原因。",
+			})
+			repeatCount = 0
+		}
+
 		_ = a.saveMessages()
 		if n := injectQueued(); n > 0 && maxSteps < hardCap {
 			maxSteps += n
@@ -455,6 +491,18 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 	return "", fmt.Errorf("超出循环次数上限: %d次", a.MaxStep)
 }
 
+func toolCallFingerprint(calls []ToolCall) string {
+	if len(calls) == 0 {
+		return ""
+	}
+	parts := make([]string, len(calls))
+	for i, c := range calls {
+		parts[i] = c.Function.Name + ":" + strings.TrimSpace(c.Function.Arguments)
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, "|")
+}
+
 func (a *Agent) Register(t tool.Tool) error {
 	err := a.registry.Register(t)
 	if err != nil {
@@ -464,11 +512,17 @@ func (a *Agent) Register(t tool.Tool) error {
 }
 
 func (a *Agent) GetToolDefinitions() []ModelTool {
-	var definitions []ModelTool
-	for _, toolFunc := range a.registry.GetAllTools() {
+	toolsMap := a.registry.GetAllTools()
+	names := make([]string, 0, len(toolsMap))
+	for name := range toolsMap {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	definitions := make([]ModelTool, 0, len(names))
+	for _, name := range names {
 		definitions = append(definitions, ModelTool{
 			Type:     "function",
-			Function: toolFunc.Definition(),
+			Function: toolsMap[name].Definition(),
 		})
 	}
 	return definitions
@@ -478,11 +532,12 @@ func (a *Agent) GetToolDefinitions() []ModelTool {
 func NewAgent() *Agent {
 	maxStep, err := strconv.ParseInt(os.Getenv("MAX_STEP"), 10, 64)
 	if err != nil || maxStep <= 0 {
-		maxStep = 10
+		maxStep = 25
 	}
+	cwd, _ := os.Getwd()
 	systemPrompt := os.Getenv("SYSTEM_PROMPT")
 	if systemPrompt == "" {
-		systemPrompt = BuildDefaultSystemPrompt("")
+		systemPrompt = ComposeSystemPrompt(cwd)
 	}
 	model := strings.TrimSpace(os.Getenv("MODEL"))
 	models := parseAvailableModels(model, os.Getenv("MODELS"))
@@ -491,17 +546,19 @@ func NewAgent() *Agent {
 		tokenBudget = 0
 	}
 	return &Agent{
-		SystemPrompt:     systemPrompt,
-		Model:            model,
-		AvailableModels:  models,
-		ApiKey:           os.Getenv("API_KEY"),
-		BaseUrl:          strings.TrimRight(os.Getenv("BASE_URL"), "/"),
-		MaxStep:          maxStep,
-		MaxHistory:       20,
-		MaxContextTokens: 24000,
-		TokenBudget:      tokenBudget,
-		PermissionMode:   PermissionAsk,
-		sessionAllowed:   make(map[string]bool),
+		SystemPrompt:       systemPrompt,
+		Model:              model,
+		AvailableModels:    models,
+		ApiKey:             os.Getenv("API_KEY"),
+		BaseUrl:            strings.TrimRight(os.Getenv("BASE_URL"), "/"),
+		MaxStep:            maxStep,
+		MaxHistory:         20,
+		MaxContextTokens:   24000,
+		WorkDir:            cwd,
+		EnableFileMentions: true,
+		TokenBudget:        tokenBudget,
+		PermissionMode:     PermissionAsk,
+		sessionAllowed:     make(map[string]bool),
 		Messages: []Message{
 			{
 				Role:    "system",

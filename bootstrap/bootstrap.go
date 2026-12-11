@@ -41,6 +41,9 @@ func NewAgent(ctx context.Context, opts Options) (*agent2.Agent, error) {
 	_ = godotenv.Load()
 
 	ag := agent2.NewAgent()
+	if opts.WorkDir != "" {
+		ag.WorkDir = opts.WorkDir
+	}
 	if os.Getenv("SYSTEM_PROMPT") == "" {
 		// 默认提示词 + 分层 AGENT.md（全局 ~/.goagent/AGENT.md → 项目 AGENT.md）
 		_ = ag.SetSystemPrompt(agent2.ComposeSystemPrompt(opts.WorkDir))
@@ -75,6 +78,7 @@ func NewAgent(ctx context.Context, opts Options) (*agent2.Agent, error) {
 	}
 
 	sandbox := plugins.NewFileSandbox(opts.WorkDir)
+	ag.UndoLastFileChange = sandbox.History.UndoLast
 	runCmd := plugins.NewRunCommand(opts.WorkDir)
 	runCmd.AllowShell = opts.AllowShell
 
@@ -91,6 +95,7 @@ func NewAgent(ctx context.Context, opts Options) (*agent2.Agent, error) {
 		&plugins.FileInfo{FileSandbox: sandbox},
 		&plugins.GrepSearch{FileSandbox: sandbox},
 		&plugins.FindFiles{FileSandbox: sandbox},
+		&plugins.GitInspect{WorkDir: opts.WorkDir},
 		agent2.NewUpdateStepsTool(ag),
 		&plugins.HttpClient{},
 		&plugins.Search{},
