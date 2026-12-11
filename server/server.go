@@ -21,8 +21,14 @@ import (
 )
 
 type confirmDecision struct {
-	Approved bool   `json:"approved"`
-	Reason   string `json:"reason"`
+	Approved    bool   `json:"approved"`
+	Reason      string `json:"reason"`
+	AlwaysAllow bool   `json:"always_allow"`
+}
+
+type confirmEntry struct {
+	toolName string
+	ch       chan confirmDecision
 }
 
 // Server 为 Web 与 Desktop 提供统一的 HTTP REST + 结构化 SSE 接口及共享静态资源。
@@ -31,7 +37,7 @@ type Server struct {
 	mode      string
 	workDir   string
 	confirmMu sync.Mutex
-	confirms  map[string]chan confirmDecision
+	confirms  map[string]confirmEntry
 	confirmID atomic.Uint64
 }
 
@@ -42,7 +48,7 @@ func New(ag *agent2.Agent, mode string) *Server {
 		agent:    ag,
 		mode:     mode,
 		workDir:  wd,
-		confirms: make(map[string]chan confirmDecision),
+		confirms: make(map[string]confirmEntry),
 	}
 }
 
@@ -54,15 +60,22 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /app.js", s.serveAsset("assets/app.js", "application/javascript; charset=utf-8"))
 
 	mux.HandleFunc("POST /api/chat/stream", s.handleChatStream)
+	mux.HandleFunc("POST /api/chat/queue", s.handleChatQueue)
+	mux.HandleFunc("DELETE /api/chat/queue", s.handleChatQueueClear)
 	mux.HandleFunc("POST /api/confirm", s.handleConfirm)
 	mux.HandleFunc("POST /api/upload", s.handleUpload)
 	mux.HandleFunc("GET /api/meta", s.handleMeta)
 	mux.HandleFunc("GET /api/metrics", s.handleMetrics)
 	mux.HandleFunc("GET /api/tools", s.handleTools)
+	mux.HandleFunc("GET /api/models", s.handleModelsGet)
+	mux.HandleFunc("POST /api/models", s.handleModelsSet)
+	mux.HandleFunc("GET /api/permissions", s.handlePermissionsGet)
+	mux.HandleFunc("POST /api/permissions", s.handlePermissionsSet)
 	mux.HandleFunc("GET /api/sessions", s.handleListSessions)
 	mux.HandleFunc("GET /api/sessions/{id}/messages", s.handleSessionMessages)
 	mux.HandleFunc("POST /api/sessions", s.handleNewSession)
 	mux.HandleFunc("POST /api/sessions/switch", s.handleSwitchSession)
+	mux.HandleFunc("POST /api/sessions/rollback", s.handleRollback)
 	mux.HandleFunc("DELETE /api/sessions", s.handleDeleteSession)
 	mux.HandleFunc("GET /api/rag/status", s.handleRAGStatus)
 	mux.HandleFunc("POST /api/rag/dir", s.handleRAGSetDir)
@@ -86,16 +99,84 @@ func (s *Server) serveAsset(assetPath, contentType string) http.HandlerFunc {
 
 func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"mode":    s.mode,
-		"model":   s.agent.Model,
-		"workdir": s.workDir,
-		"rag":     s.agent.RAGStatus(),
-		"metrics": s.agent.GetMetrics(),
+		"mode":               s.mode,
+		"model":              s.agent.Model,
+		"models":             s.agent.GetModels(),
+		"workdir":            s.workDir,
+		"rag":                s.agent.RAGStatus(),
+		"metrics":            s.agent.GetMetrics(),
+		"permission_mode":    s.agent.GetPermissionMode(),
+		"risky_tools":        s.agent.GetRiskyTools(),
+		"session_allowed":    s.agent.GetSessionAllowed(),
+		"context_tokens":     s.agent.EstimateContextTokens(),
+		"max_context_tokens": s.agent.MaxContextTokens,
 	})
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.agent.GetMetrics())
+}
+
+func (s *Server) handleModelsGet(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"current": s.agent.Model,
+		"models":  s.agent.GetModels(),
+	})
+}
+
+func (s *Server) handleModelsSet(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Model string `json:"model"`
+	}
+	if err := readJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	if err := s.agent.SetModel(req.Model); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"current": s.agent.Model,
+		"models":  s.agent.GetModels(),
+	})
+}
+
+func (s *Server) handlePermissionsGet(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"mode":            s.agent.GetPermissionMode(),
+		"risky_tools":     s.agent.GetRiskyTools(),
+		"session_allowed": s.agent.GetSessionAllowed(),
+	})
+}
+
+func (s *Server) handlePermissionsSet(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Mode                string   `json:"mode"`
+		ClearSessionAllowed bool     `json:"clear_session_allowed"`
+		RiskyTools          []string `json:"risky_tools,omitempty"`
+	}
+	if err := readJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	if req.Mode != "" {
+		if err := s.agent.SetPermissionMode(req.Mode); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+			return
+		}
+	}
+	if req.ClearSessionAllowed {
+		s.agent.ClearSessionAllowed()
+	}
+	if req.RiskyTools != nil {
+		s.agent.SetRiskyTools(req.RiskyTools)
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"mode":            s.agent.GetPermissionMode(),
+		"risky_tools":     s.agent.GetRiskyTools(),
+		"session_allowed": s.agent.GetSessionAllowed(),
+	})
 }
 
 func (s *Server) handleTools(w http.ResponseWriter, r *http.Request) {
@@ -144,6 +225,36 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{"sessions": list, "current": s.agent.CurrentSessionID()})
 }
 
+type viewMsg struct {
+	Role        string              `json:"role"`
+	Content     string              `json:"content"`
+	TurnIndex   int                 `json:"turn_index"`
+	Attachments []agent2.Attachment `json:"attachments,omitempty"`
+}
+
+func buildViewMessages(msgs []agent2.Message) []viewMsg {
+	out := make([]viewMsg, 0, len(msgs))
+	turn := 0
+	for _, m := range msgs {
+		if m.Role == "user" {
+			out = append(out, viewMsg{
+				Role:        m.Role,
+				Content:     m.Message,
+				TurnIndex:   turn,
+				Attachments: m.Attachments,
+			})
+			turn++
+		} else if m.Role == "assistant" && strings.TrimSpace(m.Message) != "" {
+			out = append(out, viewMsg{
+				Role:      m.Role,
+				Content:   m.Message,
+				TurnIndex: -1,
+			})
+		}
+	}
+	return out
+}
+
 func (s *Server) handleSessionMessages(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	msgs, err := s.agent.GetSessionMessages(id)
@@ -151,22 +262,36 @@ func (s *Server) handleSessionMessages(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]interface{}{"error": err.Error()})
 		return
 	}
-	type viewMsg struct {
-		Role        string              `json:"role"`
-		Content     string              `json:"content"`
-		Attachments []agent2.Attachment `json:"attachments,omitempty"`
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"messages":       buildViewMessages(msgs),
+		"context_tokens": s.agent.EstimateContextTokens(),
+	})
+}
+
+func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		TurnIndex int `json:"turn_index"`
 	}
-	out := make([]viewMsg, 0, len(msgs))
-	for _, m := range msgs {
-		if m.Role == "user" || (m.Role == "assistant" && strings.TrimSpace(m.Message) != "") {
-			out = append(out, viewMsg{
-				Role:        m.Role,
-				Content:     m.Message,
-				Attachments: m.Attachments,
-			})
+	if err := readJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	rolledText, err := s.agent.RollbackToUserTurn(req.TurnIndex)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	var msgs []viewMsg
+	if id := s.agent.CurrentSessionID(); id != "" {
+		if raw, gErr := s.agent.GetSessionMessages(id); gErr == nil {
+			msgs = buildViewMessages(raw)
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{"messages": out})
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"content":        rolledText,
+		"messages":       msgs,
+		"context_tokens": s.agent.EstimateContextTokens(),
+	})
 }
 
 func (s *Server) handleNewSession(w http.ResponseWriter, r *http.Request) {
@@ -260,16 +385,17 @@ func (s *Server) handlePromptSet(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleConfirm(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		ConfirmID string `json:"confirm_id"`
-		Approved  bool   `json:"approved"`
-		Reason    string `json:"reason"`
+		ConfirmID   string `json:"confirm_id"`
+		Approved    bool   `json:"approved"`
+		Reason      string `json:"reason"`
+		AlwaysAllow bool   `json:"always_allow"`
 	}
 	if err := readJSONBody(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
 		return
 	}
 	s.confirmMu.Lock()
-	ch, ok := s.confirms[req.ConfirmID]
+	entry, ok := s.confirms[req.ConfirmID]
 	if ok {
 		delete(s.confirms, req.ConfirmID)
 	}
@@ -278,8 +404,36 @@ func (s *Server) handleConfirm(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]interface{}{"error": "审批请求已过期或不存在"})
 		return
 	}
-	ch <- confirmDecision{Approved: req.Approved, Reason: req.Reason}
-	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
+	if req.Approved && req.AlwaysAllow && entry.toolName != "" {
+		s.agent.AllowToolForSession(entry.toolName)
+	}
+	entry.ch <- confirmDecision{Approved: req.Approved, Reason: req.Reason, AlwaysAllow: req.AlwaysAllow}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":              true,
+		"session_allowed": s.agent.GetSessionAllowed(),
+	})
+}
+
+func (s *Server) handleChatQueue(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Message     string              `json:"message"`
+		Attachments []agent2.Attachment `json:"attachments,omitempty"`
+	}
+	if err := readJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	if strings.TrimSpace(req.Message) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "消息不能为空"})
+		return
+	}
+	n := s.agent.EnqueueInput(req.Message, req.Attachments)
+	writeJSON(w, http.StatusOK, map[string]interface{}{"queued": n})
+}
+
+func (s *Server) handleChatQueueClear(w http.ResponseWriter, r *http.Request) {
+	s.agent.ClearQueuedInputs()
+	writeJSON(w, http.StatusOK, map[string]interface{}{"queued": 0})
 }
 
 func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
@@ -324,9 +478,12 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 
 	prevEvent := s.agent.OnToolEvent
 	prevConfirm := s.agent.OnToolConfirm
+	prevInjected := s.agent.OnInputInjected
 	defer func() {
 		s.agent.OnToolEvent = prevEvent
 		s.agent.OnToolConfirm = prevConfirm
+		s.agent.OnInputInjected = prevInjected
+		s.agent.ClearQueuedInputs()
 	}()
 
 	s.agent.OnToolEvent = func(call agent2.ToolCall, phase string, detail string) {
@@ -339,11 +496,18 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
+	s.agent.OnInputInjected = func(in agent2.QueuedInput) {
+		sendEvent("injected", map[string]interface{}{
+			"message":     in.Message,
+			"attachments": in.Attachments,
+		})
+	}
+
 	s.agent.OnToolConfirm = func(call agent2.ToolCall) (bool, string) {
 		cid := fmt.Sprintf("cfm_%d", s.confirmID.Add(1))
 		ch := make(chan confirmDecision, 1)
 		s.confirmMu.Lock()
-		s.confirms[cid] = ch
+		s.confirms[cid] = confirmEntry{toolName: call.Function.Name, ch: ch}
 		s.confirmMu.Unlock()
 
 		sendEvent("confirm", map[string]interface{}{
@@ -379,6 +543,10 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		sendEvent("error", map[string]string{"error": err.Error()})
 	}
 	sendEvent("metrics", s.agent.GetMetrics())
+	sendEvent("context", map[string]int{
+		"tokens":     s.agent.EstimateContextTokens(),
+		"max_tokens": s.agent.MaxContextTokens,
+	})
 	sendEvent("done", map[string]bool{"ok": err == nil})
 }
 

@@ -41,9 +41,13 @@ func NewAgent(ctx context.Context, opts Options) (*agent2.Agent, error) {
 	_ = godotenv.Load()
 
 	ag := agent2.NewAgent()
-	if opts.WorkDir != "" && os.Getenv("SYSTEM_PROMPT") == "" {
-		_ = ag.SetSystemPrompt(agent2.BuildDefaultSystemPrompt(opts.WorkDir))
+	if os.Getenv("SYSTEM_PROMPT") == "" {
+		// 默认提示词 + 分层 AGENT.md（全局 ~/.goagent/AGENT.md → 项目 AGENT.md）
+		_ = ag.SetSystemPrompt(agent2.ComposeSystemPrompt(opts.WorkDir))
 	}
+
+	// 工具开关配置：tools_config.json（显式路径 > 工作目录 > ~/.goagent）
+	toolsCfg := LoadToolsConfig(opts.WorkDir, os.Getenv("TOOLS_CONFIG"))
 
 	if opts.EnableMemory {
 		if err := ag.EnableMemorySupport(""); err != nil {
@@ -90,9 +94,19 @@ func NewAgent(ctx context.Context, opts Options) (*agent2.Agent, error) {
 		runCmd,
 	}
 	for _, t := range standardTools {
+		if toolsCfg.IsDisabled(t.Definition().Name) {
+			log.Info("工具已被配置禁用，跳过注册", "tool", t.Definition().Name)
+			continue
+		}
 		if err := ag.Register(t); err != nil {
 			log.Warn("注册插件失败", "tool", t.Definition().Name, "err", err)
 		}
+	}
+
+	// 配置了 risky 名单则覆盖默认高风险集合（空数组 = 全部自动放行）
+	if toolsCfg.Risky != nil {
+		ag.SetRiskyTools(*toolsCfg.Risky)
+		log.Info("高风险工具名单已按配置覆盖", "count", len(*toolsCfg.Risky))
 	}
 
 	if opts.EnableMultiAgent {

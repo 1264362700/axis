@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,6 +14,21 @@ import (
 
 	"github.com/charmbracelet/log"
 )
+
+const (
+	// PermissionReadOnly 只读模式：拦截所有高风险写/执行工具。
+	PermissionReadOnly = "readonly"
+	// PermissionAsk 默认模式：高风险工具需人工确认（支持会话级白名单）。
+	PermissionAsk = "ask"
+	// PermissionAuto 自动模式：高风险工具自动放行。
+	PermissionAuto = "auto"
+)
+
+// QueuedInput 表示运行中途插入的用户引导消息。
+type QueuedInput struct {
+	Message     string       `json:"message"`
+	Attachments []Attachment `json:"attachments,omitempty"`
+}
 
 type Agent struct {
 	SystemPrompt     string    `json:"systemPrompt"`
@@ -34,6 +50,11 @@ type Agent struct {
 	RAGDir           string       `json:"rag_dir"`
 	Metrics          *Metrics     `json:"-"`
 
+	// TokenBudget 单会话 token 预算（0 = 不限）。超限时 runLoopCore 直接中止并提示。
+	TokenBudget int64 `json:"token_budget"`
+	// tokensUsed 当前会话已消耗 token 数（NewSession/SwitchSession 时清零）。
+	tokensUsed int64
+
 	// OnToolConfirm 如果不为空，在执行高风险工具前会被调用（阻塞直到人工决定）。
 	// 返回 approved=false 表示本次不执行，工具结果会写“被拒绝”，模型据此调整。
 	OnToolConfirm func(call ToolCall) (approved bool, reason string)
@@ -42,8 +63,23 @@ type Agent struct {
 	// phase: "start" | "confirm" | "denied" | "done" | "error"
 	OnToolEvent func(call ToolCall, phase string, result string)
 
+	// OnInputInjected 在运行中途排队消息被注入上下文时回调，供 SSE 通知前端。
+	OnInputInjected func(in QueuedInput)
+
 	// 高风险工具集合（需要人工确认）；nil 表示用默认集合。
 	riskyTools map[string]bool
+
+	// 权限与会话级白名单
+	permMu         sync.RWMutex
+	PermissionMode string
+	sessionAllowed map[string]bool
+
+	// 中途插队引导队列（使用独立锁，避免阻塞在 runMu 上）
+	queueMu      sync.Mutex
+	queuedInputs []QueuedInput
+
+	// 可选模型列表
+	AvailableModels []string
 
 	// runMu 串行化 Run/RunStream，保护 Messages 和会话切换。
 	runMu sync.Mutex
@@ -61,31 +97,42 @@ type ToolCall struct {
 }
 
 func (a *Agent) trimMessage() {
-	if len(a.Messages) > a.MaxHistory {
-		difference := len(a.Messages) - a.MaxHistory
-		startIdxR := difference
-		startIdxL := startIdxR - 1
-		outIdx := -1
-		for startIdxL >= 1 || startIdxR < len(a.Messages) {
-			if startIdxL >= 1 {
-				if a.Messages[startIdxL].Role == "user" {
-					outIdx = startIdxL
-					break
-				}
-				startIdxL--
+	if len(a.Messages) <= a.MaxHistory {
+		return
+	}
+	difference := len(a.Messages) - a.MaxHistory
+	startIdxR := difference
+	startIdxL := startIdxR - 1
+	outIdx := -1
+	for startIdxL >= 1 || startIdxR < len(a.Messages) {
+		if startIdxL >= 1 {
+			if a.Messages[startIdxL].Role == "user" {
+				outIdx = startIdxL
+				break
 			}
-			if startIdxR < len(a.Messages) {
-				if a.Messages[startIdxR].Role == "user" {
-					outIdx = startIdxR
-					break
-				}
-				startIdxR++
-			}
+			startIdxL--
 		}
-		if outIdx != -1 {
-			a.Messages = append([]Message{a.Messages[0]}, a.Messages[outIdx:]...)
+		if startIdxR < len(a.Messages) {
+			if a.Messages[startIdxR].Role == "user" {
+				outIdx = startIdxR
+				break
+			}
+			startIdxR++
 		}
 	}
+	if outIdx == -1 {
+		// 兜底：窗口内找不到 user 边界时（例如全是 tool/assistant），
+		// 直接保留 system + 尾部 MaxHistory 条，防止上下文无限增长。
+		// 切点向后跳过开头的 tool 消息，避免切断 tool_calls 与 tool 结果的配对。
+		outIdx = difference
+		for outIdx < len(a.Messages) && a.Messages[outIdx].Role == "tool" {
+			outIdx++
+		}
+		if outIdx >= len(a.Messages) {
+			outIdx = len(a.Messages) - 1
+		}
+	}
+	a.Messages = append([]Message{a.Messages[0]}, a.Messages[outIdx:]...)
 }
 
 // EnableMemorySupport 启用记忆功能
@@ -101,6 +148,7 @@ func (a *Agent) EnableMemorySupport(dir string) error {
 	a.EnableMemory = true
 	// 创建默认会话
 	a.CurrentSession = store.Create("默认会话")
+	a.tokensUsed = 0
 	if len(a.CurrentSession.Messages) > 0 {
 		a.Messages = append(a.Messages, a.CurrentSession.Messages...)
 	}
@@ -115,6 +163,7 @@ func (a *Agent) NewSession(title string) error {
 		return fmt.Errorf("记忆功能未启用，请先调用 EnableMemorySupport")
 	}
 	a.CurrentSession = a.MemoryStore.Create(title)
+	a.tokensUsed = 0
 	a.Messages = []Message{
 		{
 			Role:    "system",
@@ -144,6 +193,7 @@ func (a *Agent) SwitchSession(id string) error {
 		return fmt.Errorf("会话不存在: %s", id)
 	}
 	a.CurrentSession = s
+	a.tokensUsed = 0
 	a.Messages = []Message{}
 	if len(s.Messages) > 0 {
 		a.Messages = append(a.Messages, s.Messages...)
@@ -323,8 +373,31 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 	})
 	_ = a.saveMessages()
 
+	injectQueued := func() int {
+		queued := a.DrainQueuedInputs()
+		for _, q := range queued {
+			a.Messages = append(a.Messages, Message{
+				Role:        "user",
+				Message:     q.Message,
+				Attachments: q.Attachments,
+			})
+			if a.OnInputInjected != nil {
+				a.OnInputInjected(q)
+			}
+		}
+		if len(queued) > 0 {
+			_ = a.saveMessages()
+		}
+		return len(queued)
+	}
+
 	var full strings.Builder
-	for i := 0; i < int(a.MaxStep); i++ {
+	maxSteps := int(a.MaxStep)
+	if maxSteps <= 0 {
+		maxSteps = 10
+	}
+	hardCap := maxSteps * 2
+	for i := 0; i < maxSteps; i++ {
 		reply, err := a.sendMessageStream(ctx, func(chunk string) {
 			full.WriteString(chunk)
 			if onChunk != nil {
@@ -339,6 +412,13 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 		a.Messages = append(a.Messages, *reply)
 		_ = a.saveMessages()
 		if len(reply.ToolCalls) == 0 {
+			if n := injectQueued(); n > 0 && maxSteps < hardCap {
+				maxSteps += n
+				if maxSteps > hardCap {
+					maxSteps = hardCap
+				}
+				continue
+			}
 			if onChunk != nil {
 				return full.String(), nil
 			}
@@ -348,6 +428,12 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 		toolResults := a.executeTools(ctx, reply.ToolCalls)
 		a.Messages = append(a.Messages, toolResults...)
 		_ = a.saveMessages()
+		if n := injectQueued(); n > 0 && maxSteps < hardCap {
+			maxSteps += n
+			if maxSteps > hardCap {
+				maxSteps = hardCap
+			}
+		}
 	}
 
 	return "", fmt.Errorf("超出循环次数上限: %d次", a.MaxStep)
@@ -372,7 +458,7 @@ func (a *Agent) GetToolDefinitions() []ModelTool {
 	return definitions
 }
 
-// NewAgent 构造 Agent，配置从环境变量读取：MODEL/API_KEY/BASE_URL/MAX_STEP/SYSTEM_PROMPT
+// NewAgent 构造 Agent，配置从环境变量读取：MODEL/MODELS/API_KEY/BASE_URL/MAX_STEP/SYSTEM_PROMPT
 func NewAgent() *Agent {
 	maxStep, err := strconv.ParseInt(os.Getenv("MAX_STEP"), 10, 64)
 	if err != nil || maxStep <= 0 {
@@ -382,14 +468,19 @@ func NewAgent() *Agent {
 	if systemPrompt == "" {
 		systemPrompt = BuildDefaultSystemPrompt("")
 	}
+	model := strings.TrimSpace(os.Getenv("MODEL"))
+	models := parseAvailableModels(model, os.Getenv("MODELS"))
 	return &Agent{
 		SystemPrompt:     systemPrompt,
-		Model:            os.Getenv("MODEL"),
+		Model:            model,
+		AvailableModels:  models,
 		ApiKey:           os.Getenv("API_KEY"),
 		BaseUrl:          strings.TrimRight(os.Getenv("BASE_URL"), "/"),
 		MaxStep:          maxStep,
 		MaxHistory:       20,
 		MaxContextTokens: 24000,
+		PermissionMode:   PermissionAsk,
+		sessionAllowed:   make(map[string]bool),
 		Messages: []Message{
 			{
 				Role:    "system",
@@ -403,4 +494,208 @@ func NewAgent() *Agent {
 		EnableMemory: false,
 		Metrics:      NewMetrics(),
 	}
+}
+
+func parseAvailableModels(primary, envList string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(m string) {
+		m = strings.TrimSpace(m)
+		if m != "" && !seen[m] {
+			seen[m] = true
+			out = append(out, m)
+		}
+	}
+	add(primary)
+	for _, item := range strings.Split(envList, ",") {
+		add(item)
+	}
+	for _, preset := range []string{"gpt-4o", "gpt-4o-mini", "claude-3-5-sonnet-latest", "deepseek-chat", "deepseek-reasoner"} {
+		add(preset)
+	}
+	return out
+}
+
+// SetPermissionMode 切换权限模式（readonly / ask / auto）。
+func (a *Agent) SetPermissionMode(mode string) error {
+	switch mode {
+	case PermissionReadOnly, PermissionAsk, PermissionAuto:
+	default:
+		return fmt.Errorf("无效权限模式: %s", mode)
+	}
+	a.permMu.Lock()
+	a.PermissionMode = mode
+	a.permMu.Unlock()
+	return nil
+}
+
+// GetPermissionMode 返回当前权限模式。
+func (a *Agent) GetPermissionMode() string {
+	a.permMu.RLock()
+	defer a.permMu.RUnlock()
+	if a.PermissionMode == "" {
+		return PermissionAsk
+	}
+	return a.PermissionMode
+}
+
+// AllowToolForSession 将指定工具加入当前会话的免确认白名单。
+func (a *Agent) AllowToolForSession(name string) {
+	if name == "" {
+		return
+	}
+	a.permMu.Lock()
+	if a.sessionAllowed == nil {
+		a.sessionAllowed = make(map[string]bool)
+	}
+	a.sessionAllowed[name] = true
+	a.permMu.Unlock()
+}
+
+func (a *Agent) isSessionAllowed(name string) bool {
+	a.permMu.RLock()
+	defer a.permMu.RUnlock()
+	return a.sessionAllowed[name]
+}
+
+// ClearSessionAllowed 清空本会话已放行的工具白名单。
+func (a *Agent) ClearSessionAllowed() {
+	a.permMu.Lock()
+	a.sessionAllowed = make(map[string]bool)
+	a.permMu.Unlock()
+}
+
+// GetSessionAllowed 返回当前会话已放行的工具名列表。
+func (a *Agent) GetSessionAllowed() []string {
+	a.permMu.RLock()
+	defer a.permMu.RUnlock()
+	out := make([]string, 0, len(a.sessionAllowed))
+	for k, v := range a.sessionAllowed {
+		if v {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// GetRiskyTools 返回当前受控的高风险工具列表。
+func (a *Agent) GetRiskyTools() []string {
+	src := defaultRiskyTools
+	if a.riskyTools != nil {
+		src = a.riskyTools
+	}
+	out := make([]string, 0, len(src))
+	for k, v := range src {
+		if v {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// EnqueueInput 将中途引导消息加入待注入队列，返回当前队列长度（不阻塞在 runMu 上）。
+func (a *Agent) EnqueueInput(msg string, atts []Attachment) int {
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return a.QueuedCount()
+	}
+	a.queueMu.Lock()
+	a.queuedInputs = append(a.queuedInputs, QueuedInput{Message: msg, Attachments: atts})
+	n := len(a.queuedInputs)
+	a.queueMu.Unlock()
+	return n
+}
+
+// DrainQueuedInputs 取出并清空所有待注入消息。
+func (a *Agent) DrainQueuedInputs() []QueuedInput {
+	a.queueMu.Lock()
+	defer a.queueMu.Unlock()
+	if len(a.queuedInputs) == 0 {
+		return nil
+	}
+	out := make([]QueuedInput, len(a.queuedInputs))
+	copy(out, a.queuedInputs)
+	a.queuedInputs = nil
+	return out
+}
+
+// ClearQueuedInputs 清空待注入队列。
+func (a *Agent) ClearQueuedInputs() {
+	a.queueMu.Lock()
+	a.queuedInputs = nil
+	a.queueMu.Unlock()
+}
+
+// QueuedCount 返回当前排队等待注入的消息数。
+func (a *Agent) QueuedCount() int {
+	a.queueMu.Lock()
+	defer a.queueMu.Unlock()
+	return len(a.queuedInputs)
+}
+
+// RollbackToUserTurn 回退到第 turnIndex（0-based）条用户消息之前，并返回该用户消息原文以便重新编辑。
+func (a *Agent) RollbackToUserTurn(turnIndex int) (string, error) {
+	a.runMu.Lock()
+	defer a.runMu.Unlock()
+	if turnIndex < 0 {
+		return "", fmt.Errorf("无效回退索引: %d", turnIndex)
+	}
+	seen := 0
+	targetIdx := -1
+	for i, m := range a.Messages {
+		if m.Role == "user" {
+			if seen == turnIndex {
+				targetIdx = i
+				break
+			}
+			seen++
+		}
+	}
+	if targetIdx == -1 {
+		return "", fmt.Errorf("未找到第 %d 轮用户消息", turnIndex)
+	}
+	rolledText := a.Messages[targetIdx].Message
+	a.Messages = append([]Message{}, a.Messages[:targetIdx]...)
+	_ = a.saveMessages()
+	return rolledText, nil
+}
+
+// SetModel 运行时切换推理模型（自动加入可选列表）。
+func (a *Agent) SetModel(model string) error {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return fmt.Errorf("模型名称不能为空")
+	}
+	a.runMu.Lock()
+	defer a.runMu.Unlock()
+	a.Model = model
+	found := false
+	for _, m := range a.AvailableModels {
+		if m == model {
+			found = true
+			break
+		}
+	}
+	if !found {
+		a.AvailableModels = append([]string{model}, a.AvailableModels...)
+	}
+	return nil
+}
+
+// GetModels 返回可用模型列表副本。
+func (a *Agent) GetModels() []string {
+	a.runMu.Lock()
+	defer a.runMu.Unlock()
+	out := make([]string, len(a.AvailableModels))
+	copy(out, a.AvailableModels)
+	return out
+}
+
+// EstimateContextTokens 返回当前上下文的近似 Token 数。
+func (a *Agent) EstimateContextTokens() int {
+	a.runMu.Lock()
+	defer a.runMu.Unlock()
+	return estimateMessagesTokens(a.Messages)
 }

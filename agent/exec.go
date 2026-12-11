@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -90,19 +92,37 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 		}
 	}
 
-	// 2. 高风险工具需要人工确认（阻塞直到决定）
-	if a.OnToolConfirm != nil && a.risky(name) {
-		emit("confirm", "")
-		approved, reason := a.OnToolConfirm(c)
-		if !approved {
-			log.Warn("工具调用被拒绝", "plugin", name, "reason", reason)
-			denyErr := fmt.Errorf("工具调用被人工拒绝: %s", reason)
+	// 2. 分级权限门禁（readonly 硬拦截 / auto 自动放行 / ask 会话白名单或人工确认）
+	if a.risky(name) {
+		mode := a.GetPermissionMode()
+		switch mode {
+		case PermissionReadOnly:
+			log.Warn("只读模式拦截高风险工具", "plugin", name)
+			denyErr := fmt.Errorf("只读模式禁止执行高风险工具: %s", name)
 			a.Metrics.RecordTool(name, 0, denyErr)
-			emit("denied", reason)
+			emit("denied", "只读模式已拦截写/执行操作")
 			return Message{
 				Role:       "tool",
 				ToolCallID: c.ID,
-				Message:    "工具调用被人工拒绝：" + reason,
+				Message:    "当前处于只读模式（Read-Only），禁止执行高风险或写入工具，请仅使用只读工具分析或直接给出方案。",
+			}
+		case PermissionAuto:
+			// 自动放行，跳过确认
+		default: // PermissionAsk
+			if !a.isSessionAllowed(name) && a.OnToolConfirm != nil {
+				emit("confirm", "")
+				approved, reason := a.OnToolConfirm(c)
+				if !approved {
+					log.Warn("工具调用被拒绝", "plugin", name, "reason", reason)
+					denyErr := fmt.Errorf("工具调用被人工拒绝: %s", reason)
+					a.Metrics.RecordTool(name, 0, denyErr)
+					emit("denied", reason)
+					return Message{
+						Role:       "tool",
+						ToolCallID: c.ID,
+						Message:    "工具调用被人工拒绝：" + reason,
+					}
+				}
 			}
 		}
 	}
@@ -129,8 +149,22 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 	return Message{
 		Role:       "tool",
 		ToolCallID: c.ID,
-		Message:    truncLong(result, maxToolResultBytes),
+		Message:    fitToolResult(name, result),
 	}
+}
+
+// fitToolResult 工具结果超长时自动落盘临时文件，上下文只保留摘要与文件路径，
+// 模型可按需用 read_file 等工具查看完整内容。落盘失败退回截断策略。
+func fitToolResult(toolName, result string) string {
+	if len(result) <= maxToolResultBytes {
+		return result
+	}
+	path := filepath.Join(os.TempDir(), fmt.Sprintf("goagent_tool_%s_%d.txt", toolName, time.Now().UnixNano()))
+	if err := os.WriteFile(path, []byte(result), 0644); err != nil {
+		return truncLong(result, maxToolResultBytes)
+	}
+	return fmt.Sprintf("%s\n…(输出过长已截断显示。完整结果共 %d 字节已落盘: %s)",
+		truncLong(result, maxToolResultBytes), len(result), path)
 }
 
 // truncLong 按 UTF-8 边界安全截断过长的文本。
