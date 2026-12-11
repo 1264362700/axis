@@ -17,7 +17,7 @@ import (
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lshortfile)
 
-	ag, err := bootstrap.NewAgent(context.Background(), bootstrap.HostOptions())
+	ag, err := bootstrap.NewAgent(context.Background(), bootstrap.DesktopOptions())
 	if err != nil {
 		log.Fatalf("初始化 Agent 失败: %v", err)
 	}

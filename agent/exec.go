@@ -93,30 +93,64 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 		}
 	}
 
-	// 2. 分级权限门禁（readonly 硬拦截 / auto 自动放行 / ask 会话白名单或人工确认）
-	if a.risky(name) {
+	// 2. 四级确定性风控门禁（L3 硬拦截 / ReadOnly 拦截 L1+L2 / L2 强制逐次审批 / L1 按模式与作用域白名单管控）
+	dec := a.EvaluateToolRisk(c)
+	if dec.Tier == RiskL3Forbidden {
+		log.Warn("风控硬拦截高危操作", "plugin", name, "tier", dec.Tier, "reason", dec.Reason)
+		a.Metrics.RecordTool(name, 0, fmt.Errorf("%s", dec.Reason))
+		a.RecordAudit(name, dec.Tier, "forbidden", dec.Reason, args)
+		emit("denied", dec.Reason)
+		return Message{
+			Role:       "tool",
+			ToolCallID: c.ID,
+			Message:    "安全策略硬拦截（禁止执行）：" + dec.Reason,
+		}
+	}
+
+	if dec.Tier == RiskL1Elevated || dec.Tier == RiskL2Critical {
 		mode := a.GetPermissionMode()
-		switch mode {
-		case PermissionReadOnly:
-			log.Warn("只读模式拦截高风险工具", "plugin", name)
-			denyErr := fmt.Errorf("只读模式禁止执行高风险工具: %s", name)
-			a.Metrics.RecordTool(name, 0, denyErr)
-			emit("denied", "只读模式已拦截写/执行操作")
+		if mode == PermissionReadOnly {
+			log.Warn("只读模式拦截操作", "plugin", name, "tier", dec.Tier)
+			a.Metrics.RecordTool(name, 0, fmt.Errorf("只读模式拦截: %s", dec.Reason))
+			a.RecordAudit(name, dec.Tier, "denied", "只读模式拦截: "+dec.Reason, args)
+			emit("denied", "只读模式已拦截: "+dec.Reason)
 			return Message{
 				Role:       "tool",
 				ToolCallID: c.ID,
-				Message:    "当前处于只读模式（Read-Only），禁止执行高风险或写入工具，请仅使用只读工具分析或直接给出方案。",
+				Message:    "当前处于只读模式（Read-Only），禁止执行该操作（" + dec.Reason + "）。请仅使用只读工具分析或给出方案。",
 			}
-		case PermissionAuto:
-			// 自动放行，跳过确认
-		default: // PermissionAsk
-			if !a.isSessionAllowed(name) && a.OnToolConfirm != nil {
-				emit("confirm", "")
+		}
+
+		needConfirm := false
+		if dec.Tier == RiskL2Critical {
+			// L2 极高危操作：无论 Auto 还是 Ask 模式、无论是否加入过白名单，都必须强制逐次人工确认
+			needConfirm = true
+		} else if mode != PermissionAuto {
+			// L1 可控风险：非 Auto 模式下，未命中工具名或作用域白名单时需人工确认
+			if !a.isSessionAllowed(name) && (dec.ScopeKey == "" || !a.isSessionAllowed(dec.ScopeKey)) {
+				needConfirm = true
+			}
+		}
+
+		if needConfirm {
+			if a.OnToolConfirm == nil {
+				if dec.Tier == RiskL2Critical {
+					a.Metrics.RecordTool(name, 0, fmt.Errorf("未配置审批钩子，拒绝 L2 极高危操作"))
+					a.RecordAudit(name, dec.Tier, "denied", "无审批钩子默认拒绝 L2 操作", args)
+					emit("denied", "L2 极高危操作需要人工审批")
+					return Message{
+						Role:       "tool",
+						ToolCallID: c.ID,
+						Message:    "安全策略拦截：该操作属于 L2 极高危操作（" + dec.Reason + "），当前无人工审批通道，已默认拒绝。",
+					}
+				}
+			} else {
+				emit("confirm", dec.Tier+":"+dec.Reason)
 				approved, reason := a.OnToolConfirm(c)
 				if !approved {
-					log.Warn("工具调用被拒绝", "plugin", name, "reason", reason)
-					denyErr := fmt.Errorf("工具调用被人工拒绝: %s", reason)
-					a.Metrics.RecordTool(name, 0, denyErr)
+					log.Warn("工具调用被拒绝", "plugin", name, "tier", dec.Tier, "reason", reason)
+					a.Metrics.RecordTool(name, 0, fmt.Errorf("工具调用被人工拒绝: %s", reason))
+					a.RecordAudit(name, dec.Tier, "denied", reason, args)
 					emit("denied", reason)
 					return Message{
 						Role:       "tool",
@@ -126,6 +160,7 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 				}
 			}
 		}
+		a.RecordAudit(name, dec.Tier, "allowed", dec.Reason, args)
 	}
 
 	// 3. 带 ctx 执行，确保超时或取消能真正向下传播

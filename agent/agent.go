@@ -43,6 +43,7 @@ type Agent struct {
 	MaxContextTokens   int          `json:"max_context_tokens"`
 	Profile            string       `json:"profile"`
 	WorkDir            string       `json:"work_dir,omitempty"`
+	AuditLogPath       string       `json:"-"`
 	EnableFileMentions bool         `json:"enable_file_mentions"`
 	MemoryStore        *MemoryStore `json:"-"`
 	CurrentSession   *Session     `json:"-"`
@@ -800,6 +801,16 @@ func (a *Agent) GetSteps() []TaskStep {
 	cp := make([]TaskStep, len(a.CurrentSteps))
 	copy(cp, a.CurrentSteps)
 	return cp
+}
+
+// EvaluateToolRisk 返回某次工具调用的四级风控判定（供审批 UI 与执行层共享）。
+func (a *Agent) EvaluateToolRisk(call ToolCall) PolicyDecision {
+	return EvaluateToolPolicy(a.WorkDir, call, a.riskyTools)
+}
+
+// AllowScopeForSession 将特定作用域（如 "run_command:go" 或 "write_file:workspace"）加入本会话免审批白名单。
+func (a *Agent) AllowScopeForSession(scopeKey string) {
+	a.AllowToolForSession(scopeKey)
 }
 
 // ClearSteps 清空当前任务步骤清单。

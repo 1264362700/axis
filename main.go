@@ -5,6 +5,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -31,7 +32,7 @@ func main() {
 	log.SetLevel(log.WarnLevel)
 	log.SetTimeFormat(time.Kitchen)
 
-	ag, err := bootstrap.NewAgent(context.Background(), bootstrap.HostOptions())
+	ag, err := bootstrap.NewAgent(context.Background(), bootstrap.CLIOptions())
 	if err != nil {
 		log.Fatal("初始化 Agent 失败", "err", err)
 	}
@@ -123,24 +124,37 @@ func main() {
 	stdinReader := bufio.NewReader(os.Stdin)
 	ag.OnToolConfirm = func(call agent2.ToolCall) (bool, string) {
 		if *promptFlag != "" {
-			return false, "非交互模式默认拒绝高风险操作（请加 -mode auto）"
+			return false, "非交互模式默认拒绝高风险操作（请加 -mode auto，注意 L2 极高危操作仍需交互确认）"
 		}
+		dec := ag.EvaluateToolRisk(call)
 		printMu.Lock()
 		defer printMu.Unlock()
 		if inReasoning {
 			fmt.Print("\033[0m\n")
 			inReasoning = false
 		}
-		fmt.Printf("\n\033[33m[审批] 模型请求执行高风险工具 %s\n参数: %s\n[y] 允许本次 / [a] 本会话始终允许 / [N] 拒绝: \033[0m",
-			call.Function.Name, call.Function.Arguments)
+		if dec.Tier == agent2.RiskL2Critical || !dec.AllowSessionTrust {
+			fmt.Printf("\n\033[31m[L2 极高危·不可记住] %s (%s)\n参数: %s\n[y] 允许本次 / [N] 拒绝: \033[0m",
+				call.Function.Name, dec.Reason, call.Function.Arguments)
+		} else {
+			fmt.Printf("\n\033[33m[L1 风险审批] %s (%s)\n参数: %s\n[y] 允许本次 / [a] 本会话记住此类操作 / [N] 拒绝: \033[0m",
+				call.Function.Name, dec.Reason, call.Function.Arguments)
+		}
 		ans, _ := stdinReader.ReadString('\n')
 		ans = strings.TrimSpace(strings.ToLower(ans))
 		switch ans {
 		case "y", "yes":
 			return true, ""
 		case "a", "always":
-			ag.AllowToolForSession(call.Function.Name)
-			return true, ""
+			if dec.AllowSessionTrust {
+				if dec.ScopeKey != "" {
+					ag.AllowScopeForSession(dec.ScopeKey)
+				} else {
+					ag.AllowToolForSession(call.Function.Name)
+				}
+				return true, ""
+			}
+			return false, "L2 极高危操作禁止记住，请重新输入 y 单次允许"
 		default:
 			return false, "用户在终端拒绝执行"
 		}
@@ -201,9 +215,19 @@ func main() {
 		return nil
 	}
 
-	// 单次非交互执行模式 (-p)
-	if strings.TrimSpace(*promptFlag) != "" {
-		if err := runTurn(strings.TrimSpace(*promptFlag)); err != nil {
+	// 检测管道 stdin（如 git diff | go run . -p "总结改动"）
+	pipedInput := readPipedStdin()
+	singlePrompt := strings.TrimSpace(*promptFlag)
+	if pipedInput != "" || singlePrompt != "" {
+		combined := singlePrompt
+		if pipedInput != "" {
+			if combined == "" {
+				combined = "请分析以下标准输入内容：\n\n" + pipedInput
+			} else {
+				combined = combined + "\n\n【标准输入内容】\n" + pipedInput
+			}
+		}
+		if err := runTurn(combined); err != nil {
 			fmt.Fprintf(os.Stderr, "Agent 错误: %v\n", err)
 			os.Exit(1)
 		}
@@ -254,6 +278,21 @@ func main() {
 			fmt.Printf("\033[31mAgent 错误: %v\033[0m\n\n", err)
 		}
 	}
+}
+
+func readPipedStdin() string {
+	info, err := os.Stdin.Stat()
+	if err != nil {
+		return ""
+	}
+	if (info.Mode() & os.ModeCharDevice) != 0 {
+		return "" // 交互式终端
+	}
+	data, err := io.ReadAll(io.LimitReader(os.Stdin, 64*1024))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
 }
 
 func printColoredDiff(detail string) {
@@ -378,6 +417,28 @@ func handleCommand(ag *agent2.Agent, input string) error {
 		}
 		return nil
 
+	case "/audit":
+		limit := 10
+		if len(args) > 0 {
+			if n, err := strconv.Atoi(args[0]); err == nil && n > 0 {
+				limit = n
+			}
+		}
+		entries, err := ag.ReadRecentAudits(limit)
+		if err != nil {
+			return err
+		}
+		if len(entries) == 0 {
+			fmt.Println("暂无安全审计记录")
+			return nil
+		}
+		fmt.Printf("=== 最近 %d 条安全审计 ===\n", len(entries))
+		for _, e := range entries {
+			fmt.Printf("[%s] %-11s %-10s %-14s %s\n",
+				e.Timestamp.Format("15:04:05"), e.Tier, e.Decision, e.Tool, e.Reason)
+		}
+		return nil
+
 	case "/new":
 		title := "新会话"
 		if len(args) > 0 {
@@ -476,6 +537,7 @@ func handleCommand(ag *agent2.Agent, input string) error {
 		fmt.Println("  /rewind [n]               - 回退对话到第 n 轮用户消息之前")
 		fmt.Println("  /diff                     - 查看工作区 Git 变更摘要")
 		fmt.Println("  /steps                    - 查看当前任务步骤清单")
+		fmt.Println("  /audit [n]                - 查看最近 n 条安全审计日志")
 		fmt.Println("  /tools                    - 查看已注册工具")
 		fmt.Println("  /stats                    - 查看 Token 与工具统计")
 		fmt.Println("  /rag [目录]               - 查看或重载本地知识库")

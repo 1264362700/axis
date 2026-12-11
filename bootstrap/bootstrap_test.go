@@ -36,7 +36,7 @@ func TestWebVsHostProfileToolsAndChangeWorkDir(t *testing.T) {
 		t.Fatalf("web profile must not expose host OS tools, got %v", webTools)
 	}
 
-	hostOpts := HostOptions()
+	hostOpts := CLIOptions()
 	hostOpts.WorkDir = dir1
 	hostOpts.EnableMemory = false
 	hostOpts.EnableRAG = false
@@ -44,6 +44,9 @@ func TestWebVsHostProfileToolsAndChangeWorkDir(t *testing.T) {
 	hostAg, err := NewAgent(context.Background(), hostOpts)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if hostAg.Profile != ProfileCLI {
+		t.Fatalf("expected ProfileCLI, got %s", hostAg.Profile)
 	}
 	var hostTools []string
 	for _, d := range hostAg.GetToolDefinitions() {

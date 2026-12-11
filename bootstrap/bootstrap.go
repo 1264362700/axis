@@ -19,9 +19,17 @@ import (
 const (
 	// ProfileWeb 受控沙箱模式：锁死工作区目录、禁用通用 Shell 与 OS 工具。
 	ProfileWeb = "web"
-	// ProfileHost 本机宿主模式（CLI / Desktop App）：支持全机任意路径、系统 Shell 与 OS 工具。
+	// ProfileCLI 开发者终端宿主模式：全机路径、系统 Shell、OS 工具与管道自动化。
+	ProfileCLI = "cli"
+	// ProfileDesktop 桌面工作站宿主模式：全机路径、系统 Shell 与 OS 工具。
+	ProfileDesktop = "desktop"
+	// ProfileHost 通用宿主模式别名（兼容既有调用与测试）。
 	ProfileHost = "host"
 )
+
+func isHostProfile(profile string) bool {
+	return profile == ProfileHost || profile == ProfileCLI || profile == ProfileDesktop
+}
 
 // Options 控制 Agent 统一装配的可选开关。
 type Options struct {
@@ -48,7 +56,7 @@ func WebOptions() Options {
 	}
 }
 
-// HostOptions 返回 CLI 与桌面端使用的本机宿主配置（全机文件访问 + 系统 Shell + OS 工具）。
+// HostOptions 返回通用宿主配置（兼容别名）。
 func HostOptions() Options {
 	return Options{
 		Profile:          ProfileHost,
@@ -59,6 +67,20 @@ func HostOptions() Options {
 		AllowShell:       true,
 		UnrestrictedFS:   true,
 	}
+}
+
+// CLIOptions 返回 CLI 终端宿主配置。
+func CLIOptions() Options {
+	o := HostOptions()
+	o.Profile = ProfileCLI
+	return o
+}
+
+// DesktopOptions 返回桌面端宿主配置。
+func DesktopOptions() Options {
+	o := HostOptions()
+	o.Profile = ProfileDesktop
+	return o
 }
 
 // DefaultOptions 保持兼容，默认返回 Web 安全配置。
@@ -112,11 +134,11 @@ func NewAgent(ctx context.Context, opts Options) (*agent2.Agent, error) {
 	}
 
 	sandbox := plugins.NewFileSandbox(ag.WorkDir)
-	sandbox.Unrestricted = opts.UnrestrictedFS || profile == ProfileHost
+	sandbox.Unrestricted = opts.UnrestrictedFS || isHostProfile(profile)
 	ag.UndoLastFileChange = sandbox.History.UndoLast
 
 	runCmd := plugins.NewRunCommand(ag.WorkDir)
-	runCmd.AllowShell = opts.AllowShell || profile == ProfileHost
+	runCmd.AllowShell = opts.AllowShell || isHostProfile(profile)
 	runCmd.Unrestricted = sandbox.Unrestricted
 
 	gitInspect := &plugins.GitInspect{WorkDir: ag.WorkDir}
@@ -178,7 +200,7 @@ func NewAgent(ctx context.Context, opts Options) (*agent2.Agent, error) {
 		runCmd,
 	}
 
-	if profile == ProfileHost {
+	if isHostProfile(profile) {
 		standardTools = append(standardTools,
 			sysInspect,
 			&plugins.Clipboard{},
