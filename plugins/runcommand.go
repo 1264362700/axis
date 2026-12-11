@@ -1,6 +1,7 @@
 package plugins
 
 import (
+	"agent/platform"
 	"agent/tool"
 	"context"
 	"encoding/json"
@@ -8,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 	"unicode"
@@ -31,20 +31,9 @@ type RunCommandArgs struct {
 
 func NewRunCommand(workDir string) *RunCommand {
 	// 白名单：只允许受控开发工具，默认不包含通用 shell 或任意脚本解释器（防绕过）
-	allowed := []string{
-		"git", "go", "npm", "pnpm", "yarn",
-		"ls", "dir", "cat", "type", "head", "tail", "grep", "find",
-		"pwd", "echo", "date", "whoami",
-		"make", "tsc", "cargo", "rustc",
-	}
-	if runtime.GOOS == "windows" {
-		allowed = append(allowed, "where")
-	} else {
-		allowed = append(allowed, "which")
-	}
 	return &RunCommand{
 		WorkDir:     workDir,
-		AllowedCmds: allowed,
+		AllowedCmds: platform.DefaultSafeCommands(),
 		AllowShell:  false,
 		MaxOutput:   10000, // 10KB
 		TimeoutSec:  30,
@@ -58,8 +47,14 @@ var shellCommands = map[string]bool{
 }
 
 func (r *RunCommand) isAllowed(cmd string) bool {
-	base := filepath.Base(cmd)
-	base = strings.TrimSuffix(base, ".exe")
+	// 只认命令名本身：带路径分隔符的（../../fake/git.exe、C:\bin\git、/usr/bin/go）一律拒绝，
+	// 否则 filepath.Base 会把路径剥掉，让任意路径上的程序冒充白名单成员。
+	// 命令名里也不允许空白，避免按名字比对被绕过。
+	raw := strings.TrimSpace(cmd)
+	if raw == "" || strings.ContainsAny(raw, `/\`) || strings.ContainsAny(raw, " \t\r\n") {
+		return false
+	}
+	base := strings.TrimSuffix(filepath.Base(raw), ".exe")
 	if !r.AllowShell && shellCommands[strings.ToLower(base)] {
 		return false
 	}
@@ -163,6 +158,8 @@ func (r *RunCommand) Execute(ctx context.Context, argument string) (string, erro
 	if args.Command == "" {
 		return "", fmt.Errorf("command 不能为空")
 	}
+	// 规范化命令名：白名单校验与实际执行使用同一个字符串，避免首尾空白造成不一致。
+	args.Command = strings.TrimSpace(args.Command)
 
 	if bad, reason := isDangerousCommand(args.Command, args.Args); bad {
 		return "", fmt.Errorf("%s", reason)
@@ -208,9 +205,10 @@ func (r *RunCommand) Execute(ctx context.Context, argument string) (string, erro
 
 	cmd := exec.CommandContext(runCtx, args.Command, cmdArgs...)
 	cmd.Dir = workDir
+	platform.PrepareCommand(cmd)
 
 	output, err := cmd.CombinedOutput()
-	outStr := string(output)
+	outStr := platform.NormalizeNewlines(string(output))
 	if r.MaxOutput > 0 && len(outStr) > r.MaxOutput {
 		outStr = outStr[:r.MaxOutput] + fmt.Sprintf("\n... [输出过长，已截断至 %d 字符]", r.MaxOutput)
 	}
