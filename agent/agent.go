@@ -41,6 +41,7 @@ type Agent struct {
 	MaxStep            int64        `json:"max_step"`
 	MaxHistory         int          `json:"max_history"`
 	MaxContextTokens   int          `json:"max_context_tokens"`
+	Profile            string       `json:"profile"`
 	WorkDir            string       `json:"work_dir,omitempty"`
 	EnableFileMentions bool         `json:"enable_file_mentions"`
 	MemoryStore        *MemoryStore `json:"-"`
@@ -76,6 +77,9 @@ type Agent struct {
 
 	// UndoLastFileChange 撤销最近一次磁盘文件改动（由 bootstrap 绑定到 FileSandbox.History）。
 	UndoLastFileChange func() (string, error)
+
+	// ChangeWorkDir 动态切换工作区目录（由 bootstrap 绑定）。
+	ChangeWorkDir func(dir string) (string, error)
 
 	// 任务步骤清单
 	stepsMu      sync.RWMutex

@@ -15,11 +15,12 @@ import (
 )
 
 type RunCommand struct {
-	WorkDir     string
-	AllowedCmds []string
-	AllowShell  bool
-	MaxOutput   int
-	TimeoutSec  int
+	WorkDir      string
+	AllowedCmds  []string
+	AllowShell   bool
+	Unrestricted bool
+	MaxOutput    int
+	TimeoutSec   int
 }
 
 type RunCommandArgs struct {
@@ -128,6 +129,32 @@ func splitCommandArgs(s string) ([]string, error) {
 	return args, nil
 }
 
+// isDangerousCommand 硬熔断极度危险的破坏性系统指令，即使在 Host 模式也禁止直接执行。
+func isDangerousCommand(cmd, args string) (bool, string) {
+	full := strings.ToLower(strings.TrimSpace(cmd + " " + args))
+	base := strings.ToLower(strings.TrimSuffix(filepath.Base(cmd), ".exe"))
+	switch base {
+	case "format", "mkfs", "fdisk", "diskpart", "shutdown", "reboot", "halt", "poweroff":
+		return true, fmt.Sprintf("危险系统指令 '%s' 已被安全策略拦截", base)
+	}
+	dangerousPatterns := []string{
+		"rm -rf /",
+		"rm -rf /*",
+		"rm -fr /",
+		"dd if=",
+		":(){:|:&};:",
+		"remove-item c:\\",
+		"del /f /s /q c:\\",
+		"rd /s /q c:\\",
+	}
+	for _, pat := range dangerousPatterns {
+		if strings.Contains(full, pat) {
+			return true, fmt.Sprintf("检测到高危破坏性命令模式 (%s)，已被安全策略拦截", pat)
+		}
+	}
+	return false, ""
+}
+
 func (r *RunCommand) Execute(ctx context.Context, argument string) (string, error) {
 	var args RunCommandArgs
 	if err := json.Unmarshal([]byte(argument), &args); err != nil {
@@ -135,6 +162,10 @@ func (r *RunCommand) Execute(ctx context.Context, argument string) (string, erro
 	}
 	if args.Command == "" {
 		return "", fmt.Errorf("command 不能为空")
+	}
+
+	if bad, reason := isDangerousCommand(args.Command, args.Args); bad {
+		return "", fmt.Errorf("%s", reason)
 	}
 
 	if !r.isAllowed(args.Command) {
@@ -151,6 +182,7 @@ func (r *RunCommand) Execute(ctx context.Context, argument string) (string, erro
 	}
 	if strings.TrimSpace(args.Cwd) != "" {
 		sb := NewFileSandbox(workDir)
+		sb.Unrestricted = r.Unrestricted
 		subDir, err := sb.ValidatePath(args.Cwd)
 		if err != nil {
 			return "", fmt.Errorf("cwd 非法: %w", err)

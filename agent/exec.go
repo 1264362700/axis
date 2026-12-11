@@ -25,6 +25,7 @@ var defaultRiskyTools = map[string]bool{
 	"edit_file":   true,
 	"delete_file": true,
 	"mkdir":       true,
+	"open_target": true,
 }
 
 // risky 返回工具是否被标记为高风险（需要人工确认）。

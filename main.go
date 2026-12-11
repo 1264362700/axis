@@ -31,7 +31,7 @@ func main() {
 	log.SetLevel(log.WarnLevel)
 	log.SetTimeFormat(time.Kitchen)
 
-	ag, err := bootstrap.NewAgent(context.Background(), bootstrap.DefaultOptions())
+	ag, err := bootstrap.NewAgent(context.Background(), bootstrap.HostOptions())
 	if err != nil {
 		log.Fatal("初始化 Agent 失败", "err", err)
 	}
@@ -224,8 +224,8 @@ func main() {
 	defer rl.Close()
 
 	fmt.Println("==========================================")
-	fmt.Printf("  GoAgent CLI · 模型: %s · 权限: %s\n", ag.Model, ag.GetPermissionMode())
-	fmt.Println("  支持 @文件引用 · Ctrl+C 中断生成 · /help 查看命令")
+	fmt.Printf("  GoAgent CLI [%s] · 模型: %s · 权限: %s\n", ag.Profile, ag.Model, ag.GetPermissionMode())
+	fmt.Println("  支持全机文件 & OS 工具 · @文件引用 · Ctrl+C 中断 · /help")
 	fmt.Println("==========================================")
 
 	for {
@@ -288,6 +288,21 @@ func handleCommand(ag *agent2.Agent, input string) error {
 	args := parts[1:]
 
 	switch cmd {
+	case "/cd":
+		if ag.ChangeWorkDir == nil {
+			return fmt.Errorf("未启用动态切换目录")
+		}
+		if len(args) == 0 {
+			fmt.Printf("当前工作区: %s\n", ag.WorkDir)
+			return nil
+		}
+		newDir, err := ag.ChangeWorkDir(strings.Join(args, " "))
+		if err != nil {
+			return err
+		}
+		fmt.Printf("已切换工作区至: %s\n", newDir)
+		return nil
+
 	case "/mode":
 		if len(args) == 0 {
 			fmt.Printf("当前权限模式: %s (可选: readonly | ask | auto)\n", ag.GetPermissionMode())
@@ -454,6 +469,7 @@ func handleCommand(ag *agent2.Agent, input string) error {
 
 	case "/help":
 		fmt.Println("内置命令：")
+		fmt.Println("  /cd [目录]                - 查看或切换当前工作区目录")
 		fmt.Println("  /mode [readonly|ask|auto] - 查看或切换权限模式")
 		fmt.Println("  /model [name]             - 查看或切换推理模型")
 		fmt.Println("  /undo                     - 撤销最近一次磁盘文件改动")

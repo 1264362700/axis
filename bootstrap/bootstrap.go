@@ -2,7 +2,9 @@ package bootstrap
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -14,43 +16,75 @@ import (
 	"github.com/joho/godotenv"
 )
 
+const (
+	// ProfileWeb 受控沙箱模式：锁死工作区目录、禁用通用 Shell 与 OS 工具。
+	ProfileWeb = "web"
+	// ProfileHost 本机宿主模式（CLI / Desktop App）：支持全机任意路径、系统 Shell 与 OS 工具。
+	ProfileHost = "host"
+)
+
 // Options 控制 Agent 统一装配的可选开关。
 type Options struct {
+	Profile          string
 	WorkDir          string
 	EnableMemory     bool
 	EnableRAG        bool
 	EnableMultiAgent bool
 	EnableMCP        bool
 	AllowShell       bool
+	UnrestrictedFS   bool
 }
 
-// DefaultOptions 返回推荐的生产默认配置（Memory/RAG/MultiAgent/MCP 开启，Shell 解释器关闭）。
-func DefaultOptions() Options {
+// WebOptions 返回 Web 服务使用的安全沙箱配置。
+func WebOptions() Options {
 	return Options{
+		Profile:          ProfileWeb,
 		EnableMemory:     true,
 		EnableRAG:        true,
 		EnableMultiAgent: true,
 		EnableMCP:        true,
 		AllowShell:       false,
+		UnrestrictedFS:   false,
 	}
 }
 
-// NewAgent 统一初始化 Agent、记忆、RAG、多智能体、MCP 与全部内置插件，
-// 供 CLI、Web、Desktop 三端共享，消除重复装配与能力不一致。
+// HostOptions 返回 CLI 与桌面端使用的本机宿主配置（全机文件访问 + 系统 Shell + OS 工具）。
+func HostOptions() Options {
+	return Options{
+		Profile:          ProfileHost,
+		EnableMemory:     true,
+		EnableRAG:        true,
+		EnableMultiAgent: true,
+		EnableMCP:        true,
+		AllowShell:       true,
+		UnrestrictedFS:   true,
+	}
+}
+
+// DefaultOptions 保持兼容，默认返回 Web 安全配置。
+func DefaultOptions() Options {
+	return WebOptions()
+}
+
+// NewAgent 按 Profile 装配 Agent、记忆、RAG、多智能体、MCP 与对应工具集。
 func NewAgent(ctx context.Context, opts Options) (*agent2.Agent, error) {
 	_ = godotenv.Load()
 
+	profile := opts.Profile
+	if profile == "" {
+		profile = ProfileWeb
+	}
+
 	ag := agent2.NewAgent()
+	ag.Profile = profile
 	if opts.WorkDir != "" {
 		ag.WorkDir = opts.WorkDir
 	}
 	if os.Getenv("SYSTEM_PROMPT") == "" {
-		// 默认提示词 + 分层 AGENT.md（全局 ~/.goagent/AGENT.md → 项目 AGENT.md）
-		_ = ag.SetSystemPrompt(agent2.ComposeSystemPrompt(opts.WorkDir))
+		_ = ag.SetSystemPrompt(agent2.ComposeSystemPrompt(ag.WorkDir))
 	}
 
-	// 工具开关配置：tools_config.json（显式路径 > 工作目录 > ~/.goagent）
-	toolsCfg := LoadToolsConfig(opts.WorkDir, os.Getenv("TOOLS_CONFIG"))
+	toolsCfg := LoadToolsConfig(ag.WorkDir, os.Getenv("TOOLS_CONFIG"))
 
 	if opts.EnableMemory {
 		if err := ag.EnableMemorySupport(""); err != nil {
@@ -77,10 +111,52 @@ func NewAgent(ctx context.Context, opts Options) (*agent2.Agent, error) {
 		}
 	}
 
-	sandbox := plugins.NewFileSandbox(opts.WorkDir)
+	sandbox := plugins.NewFileSandbox(ag.WorkDir)
+	sandbox.Unrestricted = opts.UnrestrictedFS || profile == ProfileHost
 	ag.UndoLastFileChange = sandbox.History.UndoLast
-	runCmd := plugins.NewRunCommand(opts.WorkDir)
-	runCmd.AllowShell = opts.AllowShell
+
+	runCmd := plugins.NewRunCommand(ag.WorkDir)
+	runCmd.AllowShell = opts.AllowShell || profile == ProfileHost
+	runCmd.Unrestricted = sandbox.Unrestricted
+
+	gitInspect := &plugins.GitInspect{WorkDir: ag.WorkDir}
+	sysInspect := &plugins.SysInspect{WorkDir: ag.WorkDir}
+
+	ag.ChangeWorkDir = func(dir string) (string, error) {
+		target := strings.TrimSpace(dir)
+		if target == "" {
+			return "", fmt.Errorf("目录不能为空")
+		}
+		if target == "~" || strings.HasPrefix(target, "~/") || strings.HasPrefix(target, `~\`) {
+			if home, err := os.UserHomeDir(); err == nil && home != "" {
+				if target == "~" {
+					target = home
+				} else {
+					target = filepath.Join(home, target[2:])
+				}
+			}
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(ag.WorkDir, target)
+		}
+		abs, err := filepath.Abs(target)
+		if err != nil {
+			return "", err
+		}
+		info, err := os.Stat(abs)
+		if err != nil || !info.IsDir() {
+			return "", fmt.Errorf("目标不是有效目录: %s", abs)
+		}
+		ag.WorkDir = abs
+		sandbox.WorkDir = abs
+		runCmd.WorkDir = abs
+		gitInspect.WorkDir = abs
+		sysInspect.WorkDir = abs
+		if os.Getenv("SYSTEM_PROMPT") == "" {
+			_ = ag.SetSystemPrompt(agent2.ComposeSystemPrompt(abs))
+		}
+		return abs, nil
+	}
 
 	standardTools := []tool.Tool{
 		&plugins.Calculator{},
@@ -95,12 +171,21 @@ func NewAgent(ctx context.Context, opts Options) (*agent2.Agent, error) {
 		&plugins.FileInfo{FileSandbox: sandbox},
 		&plugins.GrepSearch{FileSandbox: sandbox},
 		&plugins.FindFiles{FileSandbox: sandbox},
-		&plugins.GitInspect{WorkDir: opts.WorkDir},
+		gitInspect,
 		agent2.NewUpdateStepsTool(ag),
 		&plugins.HttpClient{},
 		&plugins.Search{},
 		runCmd,
 	}
+
+	if profile == ProfileHost {
+		standardTools = append(standardTools,
+			sysInspect,
+			&plugins.Clipboard{},
+			&plugins.OpenTarget{},
+		)
+	}
+
 	for _, t := range standardTools {
 		if toolsCfg.IsDisabled(t.Definition().Name) {
 			log.Info("工具已被配置禁用，跳过注册", "tool", t.Definition().Name)
@@ -111,7 +196,6 @@ func NewAgent(ctx context.Context, opts Options) (*agent2.Agent, error) {
 		}
 	}
 
-	// 配置了 risky 名单则覆盖默认高风险集合（空数组 = 全部自动放行）
 	if toolsCfg.Risky != nil {
 		ag.SetRiskyTools(*toolsCfg.Risky)
 		log.Info("高风险工具名单已按配置覆盖", "count", len(*toolsCfg.Risky))

@@ -15,6 +15,7 @@ import (
 type FileSandbox struct {
 	WorkDir      string       // 相对路径解析基准（空则用 cwd）
 	AllowedRoots []string     // 权限边界；为空时从 WorkDir/cwd 派生单根
+	Unrestricted bool         // true 时允许访问工作区以外的全机路径（Host Profile 专用）
 	History      *FileHistory // 文件写入快照历史，支持一键 /undo 回滚
 }
 
@@ -96,14 +97,25 @@ func resolvePathWithAncestors(absPath string) string {
 	}
 }
 
-// validatePath 校验路径安全性，防止目录穿越与符号链接逃逸；返回目标绝对路径
-func (fs *FileSandbox) validatePath(p string) (string, error) {
-	roots, err := fs.roots()
-	if err != nil {
-		return "", err
+// expandHome 展开开头的 ~ 为当前用户主目录。
+func expandHome(p string) string {
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if p == "~" {
+				return home
+			}
+			return filepath.Join(home, p[2:])
+		}
 	}
+	return p
+}
+
+// validatePath 校验路径安全性，防止目录穿越与符号链接逃逸；Unrestricted 模式下允许全机路径。
+func (fs *FileSandbox) validatePath(p string) (string, error) {
+	p = expandHome(p)
 
 	var targetAbs string
+	var err error
 	if filepath.IsAbs(p) {
 		targetAbs, err = filepath.Abs(p)
 		if err != nil {
@@ -120,6 +132,14 @@ func (fs *FileSandbox) validatePath(p string) (string, error) {
 		}
 	}
 
+	if fs.Unrestricted {
+		return targetAbs, nil
+	}
+
+	roots, err := fs.roots()
+	if err != nil {
+		return "", err
+	}
 	resolvedTarget := resolvePathWithAncestors(targetAbs)
 
 	// 安全检查：目标及其解析后的真实路径必须在任一允许根目录内
