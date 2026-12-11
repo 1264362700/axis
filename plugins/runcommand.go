@@ -55,10 +55,14 @@ var shellCommands = map[string]bool{
 }
 
 func (r *RunCommand) isAllowed(cmd string) bool {
-	// 提取命令名（去路径）
-	base := filepath.Base(cmd)
-	// 去除 .exe 后缀
-	base = strings.TrimSuffix(base, ".exe")
+	// 只认命令名本身：带路径分隔符的（../../fake/git.exe、C:\bin\git、/usr/bin/go）一律拒绝，
+	// 否则 filepath.Base 会把路径剥掉，让任意路径上的程序冒充白名单成员。
+	// 命令名里也不允许空白，避免按名字比对被绕过。
+	raw := strings.TrimSpace(cmd)
+	if raw == "" || strings.ContainsAny(raw, `/\`) || strings.ContainsAny(raw, " \t\r\n") {
+		return false
+	}
+	base := strings.TrimSuffix(filepath.Base(raw), ".exe")
 	if !r.AllowShell && shellCommands[strings.ToLower(base)] {
 		return false
 	}
@@ -81,6 +85,8 @@ func (r *RunCommand) Execute(ctx context.Context, argument string) (string, erro
 	if args.Command == "" {
 		return "", fmt.Errorf("command 不能为空")
 	}
+	// 规范化命令名：白名单校验与实际执行使用同一个字符串，避免首尾空白造成不一致。
+	args.Command = strings.TrimSpace(args.Command)
 
 	if !r.isAllowed(args.Command) {
 		return "", fmt.Errorf("命令 '%s' 不在允许白名单内。允许的命令: %s", args.Command, strings.Join(r.AllowedCmds, ", "))

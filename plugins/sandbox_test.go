@@ -2,6 +2,7 @@ package plugins
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,6 +35,32 @@ func TestRunCommandBlocksShellInterpreters(t *testing.T) {
 		_, err := rc.Execute(context.Background(), `{"command":"`+cmd+`","args":"-c echo hi"}`)
 		if err == nil {
 			t.Fatalf("expected command %q to be blocked", cmd)
+		}
+	}
+}
+
+// TestRunCommandRejectsPathCommand 防止白名单绕过：
+// 旧实现用 filepath.Base 剥掉路径，任意路径上的同名程序都能冒充白名单成员被执行。
+func TestRunCommandRejectsPathCommand(t *testing.T) {
+	rc := NewRunCommand(t.TempDir())
+	bad := []string{
+		`C:\Windows\System32\whoami.exe`,
+		`../../fake/git`,
+		`.\git.exe`,
+		`/usr/bin/go`,
+		`subdir/go.exe`,
+		"g it",
+	}
+	for _, cmd := range bad {
+		payload, _ := json.Marshal(map[string]string{"command": cmd})
+		_, err := rc.Execute(context.Background(), string(payload))
+		if err == nil || !strings.Contains(err.Error(), "白名单") {
+			t.Fatalf("带路径/空白的命令 %q 必须被白名单拒绝，实际: %v", cmd, err)
+		}
+	}
+	for _, cmd := range []string{"go", "git", "npm"} {
+		if !rc.isAllowed(cmd) {
+			t.Fatalf("正常白名单命令 %q 被误伤", cmd)
 		}
 	}
 }
