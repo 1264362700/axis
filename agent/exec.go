@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -129,8 +131,22 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 	return Message{
 		Role:       "tool",
 		ToolCallID: c.ID,
-		Message:    truncLong(result, maxToolResultBytes),
+		Message:    fitToolResult(name, result),
 	}
+}
+
+// fitToolResult 工具结果超长时自动落盘临时文件，上下文只保留摘要与文件路径，
+// 模型可按需用 read_file 等工具查看完整内容。落盘失败退回截断策略。
+func fitToolResult(toolName, result string) string {
+	if len(result) <= maxToolResultBytes {
+		return result
+	}
+	path := filepath.Join(os.TempDir(), fmt.Sprintf("goagent_tool_%s_%d.txt", toolName, time.Now().UnixNano()))
+	if err := os.WriteFile(path, []byte(result), 0644); err != nil {
+		return truncLong(result, maxToolResultBytes)
+	}
+	return fmt.Sprintf("%s\n…(输出过长已截断显示。完整结果共 %d 字节已落盘: %s)",
+		truncLong(result, maxToolResultBytes), len(result), path)
 }
 
 // truncLong 按 UTF-8 边界安全截断过长的文本。

@@ -34,6 +34,11 @@ type Agent struct {
 	RAGDir           string       `json:"rag_dir"`
 	Metrics          *Metrics     `json:"-"`
 
+	// TokenBudget 单会话 token 预算（0 = 不限）。超限时 runLoopCore 直接中止并提示。
+	TokenBudget int64 `json:"token_budget"`
+	// tokensUsed 当前会话已消耗 token 数（NewSession/SwitchSession 时清零）。
+	tokensUsed int64
+
 	// OnToolConfirm 如果不为空，在执行高风险工具前会被调用（阻塞直到人工决定）。
 	// 返回 approved=false 表示本次不执行，工具结果会写“被拒绝”，模型据此调整。
 	OnToolConfirm func(call ToolCall) (approved bool, reason string)
@@ -61,31 +66,42 @@ type ToolCall struct {
 }
 
 func (a *Agent) trimMessage() {
-	if len(a.Messages) > a.MaxHistory {
-		difference := len(a.Messages) - a.MaxHistory
-		startIdxR := difference
-		startIdxL := startIdxR - 1
-		outIdx := -1
-		for startIdxL >= 1 || startIdxR < len(a.Messages) {
-			if startIdxL >= 1 {
-				if a.Messages[startIdxL].Role == "user" {
-					outIdx = startIdxL
-					break
-				}
-				startIdxL--
+	if len(a.Messages) <= a.MaxHistory {
+		return
+	}
+	difference := len(a.Messages) - a.MaxHistory
+	startIdxR := difference
+	startIdxL := startIdxR - 1
+	outIdx := -1
+	for startIdxL >= 1 || startIdxR < len(a.Messages) {
+		if startIdxL >= 1 {
+			if a.Messages[startIdxL].Role == "user" {
+				outIdx = startIdxL
+				break
 			}
-			if startIdxR < len(a.Messages) {
-				if a.Messages[startIdxR].Role == "user" {
-					outIdx = startIdxR
-					break
-				}
-				startIdxR++
-			}
+			startIdxL--
 		}
-		if outIdx != -1 {
-			a.Messages = append([]Message{a.Messages[0]}, a.Messages[outIdx:]...)
+		if startIdxR < len(a.Messages) {
+			if a.Messages[startIdxR].Role == "user" {
+				outIdx = startIdxR
+				break
+			}
+			startIdxR++
 		}
 	}
+	if outIdx == -1 {
+		// 兜底：窗口内找不到 user 边界时（例如全是 tool/assistant），
+		// 直接保留 system + 尾部 MaxHistory 条，防止上下文无限增长。
+		// 切点向后跳过开头的 tool 消息，避免切断 tool_calls 与 tool 结果的配对。
+		outIdx = difference
+		for outIdx < len(a.Messages) && a.Messages[outIdx].Role == "tool" {
+			outIdx++
+		}
+		if outIdx >= len(a.Messages) {
+			outIdx = len(a.Messages) - 1
+		}
+	}
+	a.Messages = append([]Message{a.Messages[0]}, a.Messages[outIdx:]...)
 }
 
 // EnableMemorySupport 启用记忆功能
@@ -101,6 +117,7 @@ func (a *Agent) EnableMemorySupport(dir string) error {
 	a.EnableMemory = true
 	// 创建默认会话
 	a.CurrentSession = store.Create("默认会话")
+	a.tokensUsed = 0
 	if len(a.CurrentSession.Messages) > 0 {
 		a.Messages = append(a.Messages, a.CurrentSession.Messages...)
 	}
@@ -115,6 +132,7 @@ func (a *Agent) NewSession(title string) error {
 		return fmt.Errorf("记忆功能未启用，请先调用 EnableMemorySupport")
 	}
 	a.CurrentSession = a.MemoryStore.Create(title)
+	a.tokensUsed = 0
 	a.Messages = []Message{
 		{
 			Role:    "system",
@@ -144,6 +162,7 @@ func (a *Agent) SwitchSession(id string) error {
 		return fmt.Errorf("会话不存在: %s", id)
 	}
 	a.CurrentSession = s
+	a.tokensUsed = 0
 	a.Messages = []Message{}
 	if len(s.Messages) > 0 {
 		a.Messages = append(a.Messages, s.Messages...)
@@ -325,6 +344,9 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 
 	var full strings.Builder
 	for i := 0; i < int(a.MaxStep); i++ {
+		if a.TokenBudget > 0 && a.tokensUsed >= a.TokenBudget {
+			return "", fmt.Errorf("会话 token 预算已用尽（预算 %d，已用 %d），请调大 TOKEN_BUDGET 或精简上下文", a.TokenBudget, a.tokensUsed)
+		}
 		reply, err := a.sendMessageStream(ctx, func(chunk string) {
 			full.WriteString(chunk)
 			if onChunk != nil {
@@ -372,7 +394,7 @@ func (a *Agent) GetToolDefinitions() []ModelTool {
 	return definitions
 }
 
-// NewAgent 构造 Agent，配置从环境变量读取：MODEL/API_KEY/BASE_URL/MAX_STEP/SYSTEM_PROMPT
+// NewAgent 构造 Agent，配置从环境变量读取：MODEL/API_KEY/BASE_URL/MAX_STEP/SYSTEM_PROMPT/TOKEN_BUDGET
 func NewAgent() *Agent {
 	maxStep, err := strconv.ParseInt(os.Getenv("MAX_STEP"), 10, 64)
 	if err != nil || maxStep <= 0 {
@@ -382,6 +404,10 @@ func NewAgent() *Agent {
 	if systemPrompt == "" {
 		systemPrompt = BuildDefaultSystemPrompt("")
 	}
+	tokenBudget, _ := strconv.ParseInt(os.Getenv("TOKEN_BUDGET"), 10, 64)
+	if tokenBudget < 0 {
+		tokenBudget = 0
+	}
 	return &Agent{
 		SystemPrompt:     systemPrompt,
 		Model:            os.Getenv("MODEL"),
@@ -390,6 +416,7 @@ func NewAgent() *Agent {
 		MaxStep:          maxStep,
 		MaxHistory:       20,
 		MaxContextTokens: 24000,
+		TokenBudget:      tokenBudget,
 		Messages: []Message{
 			{
 				Role:    "system",

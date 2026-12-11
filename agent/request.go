@@ -13,6 +13,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/charmbracelet/log"
 )
 
 // StreamOptions 请求 SSE 流式返回时附加的选项（OpenAI 兼容）。
@@ -133,14 +135,79 @@ func (a *Agent) sendMessage(ctx context.Context) (*Message, error) {
 	return a.sendMessageStream(ctx, nil)
 }
 
+// apiError 带 HTTP 状态码的 API 错误，供重试策略判断。
+type apiError struct {
+	StatusCode int
+	Msg        string
+}
+
+func (e *apiError) Error() string {
+	return fmt.Sprintf("LLM API 错误 (HTTP %d): %s", e.StatusCode, e.Msg)
+}
+
+// isRetryable 判断错误是否值得重试：网络类错误或 429/5xx 服务端错误。
+func isRetryable(err error) bool {
+	var ae *apiError
+	if errors.As(err, &ae) {
+		return ae.StatusCode == 429 || ae.StatusCode >= 500
+	}
+	// 非 API 错误视为网络/传输类错误（Do 阶段失败），可重试
+	return true
+}
+
+const (
+	llmMaxAttempts = 3                      // 总尝试次数 = 1 次原始 + 2 次重试
+	llmRetryBase   = 500 * time.Millisecond // 首次重试退避基数（线性递增）
+)
+
 // sendMessageStream 向大模型发送流式请求，并将文本增量实时回调给 onChunk。
+// 对可重试错误（网络/429/5xx）做指数退避重试；一旦已开始输出内容则不再重试，避免重复。
 func (a *Agent) sendMessageStream(ctx context.Context, onChunk func(string)) (*Message, error) {
 	start := time.Now()
 	var usage Usage
 	var reqErr error
 	defer func() {
 		a.Metrics.RecordLLM(usage, time.Since(start), reqErr)
+		// 会话级 token 预算累计（TotalTokens 缺失时用 prompt+completion 兜底）
+		if usage.TotalTokens > 0 {
+			a.tokensUsed += int64(usage.TotalTokens)
+		} else {
+			a.tokensUsed += int64(usage.PromptTokens + usage.CompletionTokens)
+		}
 	}()
+
+	var lastErr error
+	for attempt := 0; attempt < llmMaxAttempts; attempt++ {
+		if attempt > 0 {
+			backoff := time.Duration(attempt) * llmRetryBase
+			log.Warn("LLM 请求失败，准备重试", "attempt", attempt+1, "backoff", backoff, "err", lastErr)
+			select {
+			case <-ctx.Done():
+				reqErr = ctx.Err()
+				return nil, reqErr
+			case <-time.After(backoff):
+			}
+		}
+		msg, u, emitted, err := a.sendMessageOnce(ctx, onChunk)
+		usage = u
+		if err == nil {
+			return msg, nil
+		}
+		lastErr = err
+		// 已输出部分内容或不可重试的错误：立即失败，不再重试
+		if emitted || !isRetryable(err) {
+			reqErr = err
+			return nil, err
+		}
+	}
+	reqErr = fmt.Errorf("重试 %d 次后仍失败: %w", llmMaxAttempts-1, lastErr)
+	return nil, reqErr
+}
+
+// sendMessageOnce 单次请求尝试。返回 emitted 表示是否已向 onChunk 输出过内容。
+func (a *Agent) sendMessageOnce(ctx context.Context, onChunk func(string)) (*Message, Usage, bool, error) {
+	var usage Usage
+	emitted := false
 
 	requestData := CatRequest{
 		Model:         a.Model,
@@ -155,23 +222,20 @@ func (a *Agent) sendMessageStream(ctx context.Context, onChunk func(string)) (*M
 	}
 	jsonData, err := json.Marshal(requestData)
 	if err != nil {
-		reqErr = fmt.Errorf("序列化请求失败: %w", err)
-		return nil, reqErr
+		return nil, usage, false, fmt.Errorf("序列化请求失败: %w", err)
 	}
 
 	url := strings.TrimRight(a.BaseUrl, "/") + "/v1/chat/completions"
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewBuffer(jsonData))
 	if err != nil {
-		reqErr = fmt.Errorf("创建 HTTP 请求失败: %w", err)
-		return nil, reqErr
+		return nil, usage, false, fmt.Errorf("创建 HTTP 请求失败: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+a.ApiKey)
 
 	resp, err := a.httpClient().Do(req)
 	if err != nil {
-		reqErr = err
-		return nil, reqErr
+		return nil, usage, false, err
 	}
 	defer resp.Body.Close()
 
@@ -182,8 +246,7 @@ func (a *Agent) sendMessageStream(ctx context.Context, onChunk func(string)) (*M
 		if msg == "" {
 			msg = resp.Status
 		}
-		reqErr = fmt.Errorf("LLM API 错误 (HTTP %d): %s", resp.StatusCode, msg)
-		return nil, reqErr
+		return nil, usage, false, &apiError{StatusCode: resp.StatusCode, Msg: msg}
 	}
 
 	reader := bufio.NewReader(resp.Body)
@@ -207,6 +270,7 @@ func (a *Agent) sendMessageStream(ctx context.Context, onChunk func(string)) (*M
 					delta := chunk.Choices[0].Delta
 					if delta.Content != "" {
 						sb.WriteString(delta.Content)
+						emitted = true
 						if onChunk != nil {
 							onChunk(delta.Content)
 						}
@@ -238,8 +302,8 @@ func (a *Agent) sendMessageStream(ctx context.Context, onChunk func(string)) (*M
 			if errors.Is(err, io.EOF) {
 				break
 			}
-			reqErr = fmt.Errorf("读取流式响应失败: %w", err)
-			return nil, reqErr
+			// 读流出错：若已输出内容则标记 emitted，禁止重试
+			return nil, usage, emitted, fmt.Errorf("读取流式响应失败: %w", err)
 		}
 	}
 
@@ -258,5 +322,5 @@ func (a *Agent) sendMessageStream(ctx context.Context, onChunk func(string)) (*M
 		Message:   sb.String(),
 		Role:      "assistant",
 		ToolCalls: finalTools,
-	}, nil
+	}, usage, emitted, nil
 }
