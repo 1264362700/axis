@@ -100,4 +100,14 @@ func TestAntigravityControlEndpoints(t *testing.T) {
 	if rb.Content != "q1" {
 		t.Fatalf("expected rolled back content q1, got %q", rb.Content)
 	}
+
+	// 5. 工作区文件探索与 Diff API
+	for _, fsPath := range []string{"/api/fs/tree?path=.&depth=1", "/api/fs/files", "/api/fs/diff"} {
+		req = httptest.NewRequest(http.MethodGet, fsPath, nil)
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s failed: %d %s", fsPath, rec.Code, rec.Body.String())
+		}
+	}
 }

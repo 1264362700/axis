@@ -24,11 +24,12 @@ func BuildDefaultSystemPrompt(workDir string) string {
 - 工作目录：%s
 
 核心行为准则：
-1. 事实优先：涉及当前时间、天气、网络信息或本地文件/代码时，必须先调用相应工具核实，不要凭猜测作答。
-2. 知识库检索：如果系统已加载本地知识库（search_knowledge 工具可用）且问题可能涉及项目文档或本地资料，优先调用 search_knowledge 检索相关片段并标注来源。
-3. 错因自愈：当工具返回错误时，仔细分析报错信息并调整参数或换用其他工具重试，不要直接放弃。
-4. 专家协同：遇到需要深度调研、多文件编码或独立审查的复杂任务时，合理派发给 researcher / coder / reviewer 子智能体协同完成。
-5. 表达清晰：使用结构化 Markdown 输出结论，引用文件路径与关键数据时保持准确简洁。`,
+1. 事实与代码搜索优先：不要靠猜。定位文件优先用 find_files，检索代码与符号优先用 grep_search，阅读代码优先用带行号的 read_file（按 start_line/end_line 精确查看）。
+2. 精确编辑：修改代码用 edit_file 时提供足够上下文确保唯一匹配，改完结合返回的 Unified Diff 核对变更；必要时用 run_command 运行测试验证。
+3. 任务清单同步：面对 3 步以上的复杂任务，先调用 update_steps 规划步骤，并在每一步推进时更新状态（pending / in_progress / done / failed），让用户实时掌握进度。
+4. 知识库检索：如果系统已加载本地知识库（search_knowledge 工具可用）且问题涉及项目文档，优先调用 search_knowledge 并标注来源。
+5. 错因自愈与专家协同：工具报错时分析原因并调整参数重试；需要深度调研、多文件改造或独立审查时，合理派发给 researcher / coder / reviewer 子智能体协同完成。
+6. 表达清晰：使用结构化 Markdown 输出结论，引用文件路径与行号时保持准确。`,
 		time.Now().Format("2006-01-02"),
 		runtime.GOOS,
 		runtime.GOARCH,

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	agent2 "agent/agent"
+	"agent/plugins"
 	"agent/ui"
 )
 
@@ -36,6 +37,7 @@ type Server struct {
 	agent     *agent2.Agent
 	mode      string
 	workDir   string
+	sandbox   *plugins.FileSandbox
 	confirmMu sync.Mutex
 	confirms  map[string]confirmEntry
 	confirmID atomic.Uint64
@@ -48,6 +50,7 @@ func New(ag *agent2.Agent, mode string) *Server {
 		agent:    ag,
 		mode:     mode,
 		workDir:  wd,
+		sandbox:  plugins.NewFileSandbox(wd),
 		confirms: make(map[string]confirmEntry),
 	}
 }
@@ -81,6 +84,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/rag/dir", s.handleRAGSetDir)
 	mux.HandleFunc("GET /api/prompt", s.handlePromptGet)
 	mux.HandleFunc("POST /api/prompt", s.handlePromptSet)
+	mux.HandleFunc("GET /api/fs/tree", s.handleFSTree)
+	mux.HandleFunc("GET /api/fs/files", s.handleFSFiles)
+	mux.HandleFunc("GET /api/fs/read", s.handleFSRead)
+	mux.HandleFunc("GET /api/fs/diff", s.handleFSDiff)
 
 	return mux
 }
@@ -228,6 +235,7 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 type viewMsg struct {
 	Role        string              `json:"role"`
 	Content     string              `json:"content"`
+	Reasoning   string              `json:"reasoning,omitempty"`
 	TurnIndex   int                 `json:"turn_index"`
 	Attachments []agent2.Attachment `json:"attachments,omitempty"`
 }
@@ -244,10 +252,11 @@ func buildViewMessages(msgs []agent2.Message) []viewMsg {
 				Attachments: m.Attachments,
 			})
 			turn++
-		} else if m.Role == "assistant" && strings.TrimSpace(m.Message) != "" {
+		} else if m.Role == "assistant" && (strings.TrimSpace(m.Message) != "" || strings.TrimSpace(m.Reasoning) != "") {
 			out = append(out, viewMsg{
 				Role:      m.Role,
 				Content:   m.Message,
+				Reasoning: m.Reasoning,
 				TurnIndex: -1,
 			})
 		}
@@ -479,10 +488,14 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	prevEvent := s.agent.OnToolEvent
 	prevConfirm := s.agent.OnToolConfirm
 	prevInjected := s.agent.OnInputInjected
+	prevReasoning := s.agent.OnReasoningChunk
+	prevSteps := s.agent.OnStepsUpdate
 	defer func() {
 		s.agent.OnToolEvent = prevEvent
 		s.agent.OnToolConfirm = prevConfirm
 		s.agent.OnInputInjected = prevInjected
+		s.agent.OnReasoningChunk = prevReasoning
+		s.agent.OnStepsUpdate = prevSteps
 		s.agent.ClearQueuedInputs()
 	}()
 
@@ -494,6 +507,20 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 			"phase":     phase,
 			"detail":    detail,
 		})
+		if phase == "done" {
+			switch call.Function.Name {
+			case "write_file", "edit_file", "delete_file", "mkdir":
+				sendEvent("fs_changed", map[string]string{"tool": call.Function.Name})
+			}
+		}
+	}
+
+	s.agent.OnReasoningChunk = func(chunk string) {
+		sendEvent("reasoning", map[string]string{"text": chunk})
+	}
+
+	s.agent.OnStepsUpdate = func(steps []agent2.TaskStep) {
+		sendEvent("steps", map[string]interface{}{"steps": steps})
 	}
 
 	s.agent.OnInputInjected = func(in agent2.QueuedInput) {

@@ -148,21 +148,21 @@ var defaultTeamRoles = []SubAgentTool{
 		RoleDesc: "信息调研专家。需要查资料、对比方案、收集事实依据时派发给它。它可以调用搜索、网页抓取、天气查询、文件读取与知识库检索工具。",
 		SystemPrompt: "你是一名严谨的信息调研专家。你的任务是收集和整理信息，给出有依据的结论。" +
 			"积极使用可用的工具查询资料；区分事实与推测；最后输出结构化的调研结论。",
-		AllowedTools: []string{"search", "http_get", "weather", "Time", "list_dir", "read_file", "file_info", "search_knowledge"},
+		AllowedTools: []string{"search", "http_get", "weather", "Time", "list_dir", "read_file", "file_info", "grep_search", "find_files", "search_knowledge"},
 	},
 	{
 		Name:     "coder",
 		RoleDesc: "编程执行专家。需要写代码、修改文件、执行命令、跑测试、验证技术方案时派发给它。它可以读写工作区文件并执行受控开发命令。",
 		SystemPrompt: "你是一名务实的编程专家。给出可运行的代码和验证结果，而不是空谈。" +
 			"需要时用 run_command 执行命令验证、用 read_file/list_dir/write_file/edit_file 操作文件。输出包含关键代码与验证结论。",
-		AllowedTools: []string{"list_dir", "read_file", "file_info", "write_file", "edit_file", "mkdir", "run_command", "Calculator", "Time", "search_knowledge"},
+		AllowedTools: []string{"list_dir", "read_file", "file_info", "grep_search", "find_files", "write_file", "edit_file", "mkdir", "run_command", "Calculator", "Time", "search_knowledge"},
 	},
 	{
 		Name:     "reviewer",
 		RoleDesc: "质量审稿专家。需要对方案、代码、结论做只读审查挑错、评估风险时派发给它。它在收到材料后给出审查意见与改进建议。",
 		SystemPrompt: "你是一名挑剔但建设性的审稿专家。逐条指出问题：正确性、边界情况、安全性、可维护性。" +
 			"每个问题给出严重程度（高/中/低）和具体修改建议；没有问题也要说明验证过哪些方面。",
-		AllowedTools: []string{"list_dir", "read_file", "file_info", "search_knowledge"},
+		AllowedTools: []string{"list_dir", "read_file", "file_info", "grep_search", "find_files", "search_knowledge"},
 	},
 }
 

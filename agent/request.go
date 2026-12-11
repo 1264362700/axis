@@ -50,9 +50,11 @@ type StreamChunk struct {
 	Choices []struct {
 		Index int `json:"index"`
 		Delta struct {
-			Content   string           `json:"content,omitempty"`
-			Role      string           `json:"role"`
-			ToolCalls []StreamToolCall `json:"tool_calls,omitempty"`
+			Content          string           `json:"content,omitempty"`
+			ReasoningContent string           `json:"reasoning_content,omitempty"`
+			Reasoning        string           `json:"reasoning,omitempty"`
+			Role             string           `json:"role"`
+			ToolCalls        []StreamToolCall `json:"tool_calls,omitempty"`
 		} `json:"delta"`
 	} `json:"choices"`
 	Usage *Usage `json:"usage,omitempty"`
@@ -168,6 +170,12 @@ func (a *Agent) sendMessageStream(ctx context.Context, onChunk func(string)) (*M
 	var reqErr error
 	defer func() {
 		a.Metrics.RecordLLM(usage, time.Since(start), reqErr)
+		// 会话级 token 预算累计（TotalTokens 缺失时用 prompt+completion 兜底）
+		if usage.TotalTokens > 0 {
+			a.tokensUsed += int64(usage.TotalTokens)
+		} else {
+			a.tokensUsed += int64(usage.PromptTokens + usage.CompletionTokens)
+		}
 	}()
 
 	var lastErr error
@@ -245,6 +253,7 @@ func (a *Agent) sendMessageOnce(ctx context.Context, onChunk func(string)) (*Mes
 
 	reader := bufio.NewReader(resp.Body)
 	var sb strings.Builder
+	var reasoningSB strings.Builder
 	toolMap := make(map[int]*ToolCall)
 
 	for {
@@ -262,6 +271,17 @@ func (a *Agent) sendMessageOnce(ctx context.Context, onChunk func(string)) (*Mes
 				}
 				if len(chunk.Choices) > 0 {
 					delta := chunk.Choices[0].Delta
+					rDelta := delta.ReasoningContent
+					if rDelta == "" {
+						rDelta = delta.Reasoning
+					}
+					if rDelta != "" {
+						reasoningSB.WriteString(rDelta)
+						emitted = true
+						if a.OnReasoningChunk != nil {
+							a.OnReasoningChunk(rDelta)
+						}
+					}
 					if delta.Content != "" {
 						sb.WriteString(delta.Content)
 						emitted = true
@@ -314,6 +334,7 @@ func (a *Agent) sendMessageOnce(ctx context.Context, onChunk func(string)) (*Mes
 
 	return &Message{
 		Message:   sb.String(),
+		Reasoning: reasoningSB.String(),
 		Role:      "assistant",
 		ToolCalls: finalTools,
 	}, usage, emitted, nil

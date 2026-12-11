@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -132,5 +134,39 @@ func TestSetModelUpdatesList(t *testing.T) {
 	models := a.GetModels()
 	if len(models) == 0 || models[0] != "custom-model-v1" {
 		t.Fatalf("expected custom-model-v1 at head of models, got %v", models)
+	}
+}
+
+func TestReasoningStreamAndUpdateSteps(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"先思考一下\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"最终结论\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	a := newTestAgent(t)
+	a.BaseUrl = srv.URL
+	var gotReasoning string
+	a.OnReasoningChunk = func(c string) { gotReasoning += c }
+
+	out, err := a.RunStream(context.Background(), "hi", nil)
+	if err != nil {
+		t.Fatalf("RunStream failed: %v", err)
+	}
+	if out != "最终结论" || gotReasoning != "先思考一下" {
+		t.Fatalf("unexpected out=%q reasoning=%q", out, gotReasoning)
+	}
+
+	var gotSteps []TaskStep
+	a.OnStepsUpdate = func(steps []TaskStep) { gotSteps = steps }
+	stTool := NewUpdateStepsTool(a)
+	_, err = stTool.Execute(context.Background(), `{"steps":[{"title":"分析","status":"done"},{"title":"编码","status":"in_progress"}]}`)
+	if err != nil {
+		t.Fatalf("UpdateSteps failed: %v", err)
+	}
+	if len(gotSteps) != 2 || gotSteps[1].Status != "in_progress" {
+		t.Fatalf("unexpected steps: %+v", gotSteps)
 	}
 }

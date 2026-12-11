@@ -47,6 +47,16 @@ func (fs *FileSandbox) roots() ([]string, error) {
 	return []string{abs}, nil
 }
 
+// BaseDir 返回相对路径的解析基准目录（取首个允许根）
+func (fs *FileSandbox) BaseDir() (string, error) {
+	return fs.baseDir()
+}
+
+// ValidatePath 校验路径安全性，防止目录穿越与符号链接逃逸；返回目标绝对路径
+func (fs *FileSandbox) ValidatePath(p string) (string, error) {
+	return fs.validatePath(p)
+}
+
 // baseDir 返回相对路径的解析基准目录（取首个允许根）
 func (fs *FileSandbox) baseDir() (string, error) {
 	roots, err := fs.roots()
@@ -223,15 +233,17 @@ func (l *ListDir) Definition() tool.ToolDefinition {
 	}
 }
 
-// ReadFile 读取文件内容（支持分段读取）
+// ReadFile 读取文件内容（支持按行号范围或字节分段读取）
 type ReadFile struct {
 	*FileSandbox
 }
 
 type ReadFileArgs struct {
-	Path   string `json:"path"`
-	Offset int64  `json:"offset,omitempty"`
-	Limit  int    `json:"limit,omitempty"`
+	Path      string `json:"path"`
+	StartLine int    `json:"start_line,omitempty"`
+	EndLine   int    `json:"end_line,omitempty"`
+	Offset    int64  `json:"offset,omitempty"`
+	Limit     int    `json:"limit,omitempty"`
 }
 
 func (r *ReadFile) Execute(ctx context.Context, argument string) (string, error) {
@@ -258,62 +270,104 @@ func (r *ReadFile) Execute(ctx context.Context, argument string) (string, error)
 
 	totalSize := info.Size()
 
-	// 未指定 limit 时，整体不得超过默认上限；指定 limit 时按 limit 读取（仍受总体上限约束，避免一次读太大）
-	limit := args.Limit
-	if limit == 0 {
-		if totalSize > maxFileSize {
-			return "", fmt.Errorf("文件过大 (%d bytes)，最大允许 %d bytes，请指定 offset/limit 分段读取", totalSize, maxFileSize)
+	// 如果显式传了字节偏移或 limit，走兼容字节分段模式
+	if args.Offset > 0 || args.Limit > 0 {
+		limit := args.Limit
+		if limit == 0 {
+			limit = int(totalSize)
 		}
-		limit = int(totalSize)
-	} else if int64(limit) > maxFileSize {
-		limit = maxFileSize
+		if int64(limit) > maxFileSize {
+			limit = maxFileSize
+		}
+		content, err := os.ReadFile(path)
+		if err != nil {
+			return "", fmt.Errorf("读取文件失败: %w", err)
+		}
+		start := args.Offset
+		if start < 0 {
+			start = 0
+		}
+		if start > totalSize {
+			start = totalSize
+		}
+		end := start + int64(limit)
+		if end > totalSize {
+			end = totalSize
+		}
+		segment := content[start:end]
+		truncated := ""
+		if end < totalSize {
+			truncated = fmt.Sprintf("\n... [文件共 %d 字节，已读 %d-%d，余下未读，如需继续请指定 offset=%d]", totalSize, start+1, end, end)
+		}
+		return fmt.Sprintf("文件 %s 的内容（共 %d 字节，已读 %d 字节）%s:\n\n%s", args.Path, totalSize, len(segment), truncated, string(segment)), nil
 	}
 
-	content, err := os.ReadFile(path)
+	if totalSize > 2*1024*1024 {
+		return "", fmt.Errorf("文件过大 (%d bytes)，超过 2MB，请使用 offset/limit 分段读取", totalSize)
+	}
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		return "", fmt.Errorf("读取文件失败: %w", err)
 	}
+	norm := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	lines := strings.Split(norm, "\n")
+	totalLines := len(lines)
 
-	// 应用 offset
-	start := args.Offset
-	if start < 0 {
-		start = 0
+	startLine := args.StartLine
+	if startLine <= 0 {
+		startLine = 1
 	}
-	if start > totalSize {
-		start = totalSize
+	endLine := args.EndLine
+	if endLine <= 0 {
+		endLine = startLine + 299
 	}
-	end := start + int64(limit)
-	if end > totalSize {
-		end = totalSize
+	if endLine-startLine > 499 {
+		endLine = startLine + 499
 	}
-	segment := content[start:end]
+	if startLine > totalLines {
+		return fmt.Sprintf("文件 %s 共 %d 行，请求的起始行 %d 超出范围。", args.Path, totalLines, startLine), nil
+	}
+	if endLine > totalLines {
+		endLine = totalLines
+	}
 
-	truncated := ""
-	if end < totalSize {
-		truncated = fmt.Sprintf("\n... [文件共 %d 字节，已读 %d-%d，余下未读，如需继续请指定 offset=%d]", totalSize, start+1, end, end)
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "文件 %s（第 %d-%d 行，共 %d 行）：\n", args.Path, startLine, endLine, totalLines)
+	for i := startLine; i <= endLine; i++ {
+		fmt.Fprintf(&sb, "%4d | %s\n", i, lines[i-1])
 	}
-
-	return fmt.Sprintf("文件 %s 的内容（共 %d 字节，已读 %d 字节）%s:\n\n%s", args.Path, totalSize, len(segment), truncated, string(segment)), nil
+	if endLine < totalLines {
+		fmt.Fprintf(&sb, "... [余下 %d 行未显示，继续请指定 start_line=%d]", totalLines-endLine, endLine+1)
+	}
+	return sb.String(), nil
 }
 
 func (r *ReadFile) Definition() tool.ToolDefinition {
 	return tool.ToolDefinition{
 		Name:        "read_file",
-		Description: "读取工作区内指定文件的内容。支持 offset/limit 分段读取，避免大文件一次塞满对话。单次读取上限 100KB。",
+		Description: "读取工作区内指定文件内容并附带行号。支持 start_line/end_line 按行号精确读取（默认 1-300 行），也支持 offset/limit 字节分段。",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"path": map[string]any{
 					"type":        "string",
-					"description": "文件路径，相对于工作目录，如 'main.go' 或 'src/app.go'",
+					"description": "文件路径，相对于工作目录，如 'main.go' 或 'agent/agent.go'",
+				},
+				"start_line": map[string]any{
+					"type":        "integer",
+					"description": "起始行号（1-based），默认 1",
+				},
+				"end_line": map[string]any{
+					"type":        "integer",
+					"description": "结束行号（1-based，包含），默认 start_line + 299",
 				},
 				"offset": map[string]any{
 					"type":        "integer",
-					"description": "起始字节偏移（从 0 开始），用于分段读取大文件",
+					"description": "可选：起始字节偏移（兼容大文件字节分段）",
 				},
 				"limit": map[string]any{
 					"type":        "integer",
-					"description": "本次最多读取的字节数，默认读取整文件（不超过 100KB）",
+					"description": "可选：最多读取字节数",
 				},
 			},
 			"required": []string{"path"},
@@ -440,27 +494,91 @@ func (e *EditFile) Execute(ctx context.Context, argument string) (string, error)
 		return "", fmt.Errorf("读取文件失败: %w", err)
 	}
 
+	if args.OldStr == "" {
+		return "", fmt.Errorf("old_str 不能为空")
+	}
+
 	text := string(content)
+	count := strings.Count(text, args.OldStr)
+	if count == 0 {
+		return "", fmt.Errorf("未找到匹配内容，请先用 read_file 核对精确行内容")
+	}
+	if !args.ReplaceAll && count > 1 {
+		var lineNums []string
+		pos := 0
+		for {
+			idx := strings.Index(text[pos:], args.OldStr)
+			if idx < 0 {
+				break
+			}
+			lineNo := strings.Count(text[:pos+idx], "\n") + 1
+			lineNums = append(lineNums, fmt.Sprintf("%d", lineNo))
+			pos += idx + len(args.OldStr)
+		}
+		return "", fmt.Errorf("找到 %d 处匹配（行号: %s），请补充更多上下文使 old_str 唯一，或设置 replace_all=true", count, strings.Join(lineNums, ", "))
+	}
+
 	var replaced string
-	count := 0
 	if args.ReplaceAll {
 		replaced = strings.ReplaceAll(text, args.OldStr, args.NewStr)
-		count = strings.Count(text, args.OldStr)
 	} else {
 		replaced = strings.Replace(text, args.OldStr, args.NewStr, 1)
-		if strings.Contains(text, args.OldStr) {
-			count = 1
-		}
-	}
-	if count == 0 {
-		return "", fmt.Errorf("未找到匹配内容: %s", args.OldStr)
 	}
 
 	if err := os.WriteFile(path, []byte(replaced), 0o644); err != nil {
 		return "", fmt.Errorf("写入文件失败: %w", err)
 	}
 
-	return fmt.Sprintf("编辑文件 %s 成功，替换 %d 处", args.Path, count), nil
+	diffText := buildUnifiedDiff(args.Path, text, replaced)
+	return fmt.Sprintf("编辑文件 %s 成功（替换 %d 处）\n```diff\n%s```", args.Path, count, diffText), nil
+}
+
+// buildUnifiedDiff 生成精简的 Unified Diff 片段（含上下 2 行上下文）。
+func buildUnifiedDiff(relPath, before, after string) string {
+	oldLines := strings.Split(strings.ReplaceAll(before, "\r\n", "\n"), "\n")
+	newLines := strings.Split(strings.ReplaceAll(after, "\r\n", "\n"), "\n")
+
+	prefix := 0
+	for prefix < len(oldLines) && prefix < len(newLines) && oldLines[prefix] == newLines[prefix] {
+		prefix++
+	}
+	suffix := 0
+	for suffix < len(oldLines)-prefix && suffix < len(newLines)-prefix &&
+		oldLines[len(oldLines)-1-suffix] == newLines[len(newLines)-1-suffix] {
+		suffix++
+	}
+
+	ctxStart := prefix - 2
+	if ctxStart < 0 {
+		ctxStart = 0
+	}
+	oldEnd := len(oldLines) - suffix
+	newEnd := len(newLines) - suffix
+	ctxOldEnd := oldEnd + 2
+	if ctxOldEnd > len(oldLines) {
+		ctxOldEnd = len(oldLines)
+	}
+	ctxNewEnd := newEnd + 2
+	if ctxNewEnd > len(newLines) {
+		ctxNewEnd = len(newLines)
+	}
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "--- a/%s\n+++ b/%s\n@@ -%d,%d +%d,%d @@\n",
+		relPath, relPath, ctxStart+1, ctxOldEnd-ctxStart, ctxStart+1, ctxNewEnd-ctxStart)
+	for i := ctxStart; i < prefix; i++ {
+		fmt.Fprintf(&sb, " %s\n", oldLines[i])
+	}
+	for i := prefix; i < oldEnd; i++ {
+		fmt.Fprintf(&sb, "-%s\n", oldLines[i])
+	}
+	for i := prefix; i < newEnd; i++ {
+		fmt.Fprintf(&sb, "+%s\n", newLines[i])
+	}
+	for i := oldEnd; i < ctxOldEnd; i++ {
+		fmt.Fprintf(&sb, " %s\n", oldLines[i])
+	}
+	return sb.String()
 }
 
 func (e *EditFile) Definition() tool.ToolDefinition {

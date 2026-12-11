@@ -3,320 +3,344 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>GoAgent</title>
+  <title>GoAgent IDE</title>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <div class="app-shell">
-    <!-- 左侧边栏 -->
-    <aside class="sidebar" id="sidebar">
-      <div class="sidebar-top">
-        <div class="brand">
-          <div class="brand-logo" aria-hidden="true">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
-              <defs>
-                <linearGradient id="brandGrad" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
-                  <stop offset="0%" stop-color="#818cf8"/>
-                  <stop offset="55%" stop-color="#6366f1"/>
-                  <stop offset="100%" stop-color="#22d3ee"/>
-                </linearGradient>
-              </defs>
-              <path d="M12 2L20.5 7V17L12 22L3.5 17V7L12 2Z" stroke="url(#brandGrad)" stroke-width="1.8" fill="rgba(99,102,241,0.12)"/>
-              <path d="M12 7.2L16.2 9.6V14.4L12 16.8L7.8 14.4V9.6L12 7.2Z" fill="url(#brandGrad)"/>
-            </svg>
-          </div>
-          <div class="brand-text">
-            <span class="brand-name">GoAgent</span>
-            <span class="brand-mode" id="modeBadge">Workspace</span>
-          </div>
-        </div>
-        <button class="icon-btn" id="btnCollapseSidebar" title="收起侧边栏">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9 3v18"/></svg>
+  <div class="ide-root">
+    <!-- 顶部标题栏 (42px) -->
+    <header class="titlebar">
+      <div class="titlebar-left">
+        <button class="t-icon-btn" id="btnToggleLeft" title="切换左侧栏 (Ctrl+B)">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="2.5"/><path d="M9 3v18"/></svg>
         </button>
+        <div class="brand-inline">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none">
+            <defs>
+              <linearGradient id="agLogo" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#818cf8"/>
+                <stop offset="100%" stop-color="#22d3ee"/>
+              </linearGradient>
+            </defs>
+            <path d="M12 2L20.5 7V17L12 22L3.5 17V7L12 2Z" stroke="url(#agLogo)" stroke-width="1.9" fill="rgba(99,102,241,0.12)"/>
+            <path d="M12 7.5L16 9.8V14.2L12 16.5L8 14.2V9.8L12 7.5Z" fill="url(#agLogo)"/>
+          </svg>
+          <span class="brand-name">GoAgent</span>
+          <span class="mode-tag" id="modeBadge">IDE</span>
+        </div>
+        <span class="sep-slash">/</span>
+        <span class="session-crumb" id="currentSessionTitle">默认会话</span>
       </div>
 
-      <div class="sidebar-create">
-        <button class="new-chat-btn" id="btnNewSession">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
-          <span>新建对话</span>
-          <kbd>Ctrl K</kbd>
+      <div class="titlebar-right">
+        <div class="ctx-pill" title="当前上下文窗口估算用量">
+          <span class="ctx-bar"><span class="ctx-fill" id="ctxFill"></span></span>
+          <span id="ctxText">0 / 24k</span>
+        </div>
+        <button class="t-btn" id="btnToggleRight" title="切换右侧工作台面板">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="2.5"/><path d="M15 3v18"/></svg>
+          <span>工作台</span>
+        </button>
+        <button class="t-icon-btn" id="btnTheme" title="切换深/浅主题">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
         </button>
       </div>
+    </header>
 
-      <div class="sidebar-label">最近会话</div>
-      <div class="session-list" id="sessionList"></div>
+    <!-- 三栏主体 -->
+    <div class="ide-body">
+      <!-- 1. 左侧 Activity Bar + 侧栏 -->
+      <div class="left-dock" id="leftDock">
+        <nav class="activity-bar" aria-label="视图切换">
+          <button class="act-btn active" data-view="sessions" title="会话历史">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          </button>
+          <button class="act-btn" data-view="explorer" title="工作区文件">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          </button>
+          <button class="act-btn" data-view="changes" title="Git 源码变更">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/></svg>
+            <span class="act-badge" id="changesBadge" hidden>0</span>
+          </button>
+          <div class="act-spacer"></div>
+          <button class="act-btn" id="btnActTools" title="工具与配置">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          </button>
+        </nav>
 
-      <div class="sidebar-dock">
-        <button class="dock-btn" data-drawer-tab="tools" title="工具箱">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
-          <span class="dock-badge" id="toolCount">0</span>
-        </button>
-        <button class="dock-btn" data-drawer-tab="permissions" title="权限管理">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-        </button>
-        <button class="dock-btn" data-drawer-tab="metrics" title="运行指标">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>
-          <span class="dock-badge" id="tokenCountMini">0</span>
-        </button>
-        <button class="dock-btn" data-drawer-tab="rag" title="知识库">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
-          <span class="dock-dot off" id="ragDot"></span>
-        </button>
-        <button class="dock-btn" data-drawer-tab="prompt" title="系统提示词">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
-        </button>
+        <aside class="left-panel">
+          <!-- View 1: Sessions -->
+          <div class="left-view active" id="view-sessions">
+            <div class="panel-head">
+              <span>会话列表</span>
+              <button class="panel-icon-btn" id="btnNewSession" title="新建对话 (Ctrl+K)">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
+              </button>
+            </div>
+            <div class="session-list" id="sessionList"></div>
+          </div>
+
+          <!-- View 2: Explorer -->
+          <div class="left-view" id="view-explorer">
+            <div class="panel-head">
+              <span>资源管理器</span>
+              <button class="panel-icon-btn" id="btnRefreshTree" title="刷新文件树">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+              </button>
+            </div>
+            <div class="tree-scroll" id="fileTree"></div>
+          </div>
+
+          <!-- View 3: Changes -->
+          <div class="left-view" id="view-changes">
+            <div class="panel-head">
+              <span>源码变更</span>
+              <button class="panel-icon-btn" id="btnRefreshDiff" title="刷新 Git 状态">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+              </button>
+            </div>
+            <div class="changes-list" id="changesList"></div>
+          </div>
+        </aside>
       </div>
-    </aside>
 
-    <!-- 主画布 -->
-    <div class="main-area">
-      <div class="ambient-glow" aria-hidden="true"></div>
-
-      <header class="topbar">
-        <div class="topbar-left">
-          <button class="icon-btn expand-btn" id="btnExpandSidebar" title="展开侧边栏">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9 3v18"/></svg>
-          </button>
-          <span class="current-title" id="currentSessionTitle">默认会话</span>
-        </div>
-        <div class="topbar-right">
-          <div class="ctx-pill" id="ctxPill" title="当前上下文窗口估算用量">
-            <span class="ctx-bar"><span class="ctx-fill" id="ctxFill"></span></span>
-            <span id="ctxText">0 / 24k</span>
+      <!-- 2. 中栏：Agent 对话 + Live Steps + Composer -->
+      <main class="center-pane">
+        <!-- Live Task Checklist -->
+        <div class="live-steps-bar" id="liveStepsBar" hidden>
+          <div class="live-steps-head" id="liveStepsToggle">
+            <span class="live-steps-title" id="liveStepsTitle">任务进度 (0/0)</span>
+            <svg class="step-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg>
           </div>
-          <button class="ghost-btn" id="btnOpenInspector" title="打开工作台检查器">
-            <span id="ragText">RAG 关闭</span>
-          </button>
-          <button class="icon-btn" id="btnTheme" title="切换深/浅主题">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
-          </button>
-        </div>
-      </header>
-
-      <!-- 消息流 -->
-      <main class="chat-scroll" id="chatScroll">
-        <div class="chat-container" id="chatContainer">
-          <section class="welcome" id="welcomeScreen">
-            <div class="welcome-eyebrow">
-              <span class="eyebrow-dot"></span>
-              <span>GoAgent · Antigravity Mode</span>
-            </div>
-            <h1 class="welcome-title">今天想一起解决什么问题？</h1>
-            <p class="welcome-sub">支持运行中随时插队引导、节点回退重编辑、分级权限管控与模型实时切换。</p>
-            <div class="quick-grid">
-              <button class="quick-card" data-prompt="帮我查看当前工作目录的文件结构，并总结项目核心模块。">
-                <div class="quick-icon">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-                </div>
-                <div class="quick-body">
-                  <div class="quick-title">浏览工作区</div>
-                  <div class="quick-desc">梳理目录结构与核心模块职责</div>
-                </div>
-              </button>
-              <button class="quick-card" data-prompt="检索本地知识库，总结 GoAgent 的核心架构要点。">
-                <div class="quick-icon">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
-                </div>
-                <div class="quick-body">
-                  <div class="quick-title">检索本地知识库</div>
-                  <div class="quick-desc">按需调用 search_knowledge 获取依据</div>
-                </div>
-              </button>
-              <button class="quick-card" data-prompt="帮我运行 go test ./... 并检查是否有测试失败或警告。">
-                <div class="quick-icon">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
-                </div>
-                <div class="quick-body">
-                  <div class="quick-title">运行测试闭环</div>
-                  <div class="quick-desc">经人工审批后执行受控终端命令</div>
-                </div>
-              </button>
-              <button class="quick-card" data-prompt="查一下现在的时间和北京今天的天气情况。">
-                <div class="quick-icon">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-                </div>
-                <div class="quick-body">
-                  <div class="quick-title">实时信息工具</div>
-                  <div class="quick-desc">并发调用时间与天气插件</div>
-                </div>
-              </button>
-            </div>
-          </section>
+          <div class="live-steps-list" id="liveStepsList"></div>
         </div>
 
-        <button class="scroll-bottom-btn" id="btnScrollBottom" type="button" hidden title="回到底部">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14"/><path d="M19 12l-7 7-7-7"/></svg>
-        </button>
-      </main>
-
-      <!-- Antigravity 风格底部控制台 -->
-      <div class="composer-wrap">
-        <!-- 悬浮非遮挡审批卡片 -->
-        <div class="confirm-bar" id="confirmBar" hidden>
-          <div class="confirm-bar-head">
-            <span class="confirm-badge">需要审批</span>
-            <code class="confirm-bar-tool" id="confirmToolName"></code>
-            <span class="confirm-bar-hint">核对参数后选择操作</span>
-          </div>
-          <pre class="confirm-bar-args" id="confirmToolArgs"></pre>
-          <div class="confirm-bar-foot">
-            <input type="text" id="confirmDenyReason" placeholder="拒绝原因（可选）">
-            <div class="confirm-bar-btns">
-              <button class="danger-btn" id="btnDenyTool" type="button">拒绝</button>
-              <button class="ghost-btn" id="btnApproveOnce" type="button">允许本次</button>
-              <button class="primary-btn" id="btnApproveAlways" type="button">本会话始终允许</button>
-            </div>
-          </div>
-        </div>
-
-        <!-- 中途插队引导队列条 -->
-        <div class="queue-strip" id="queueStrip" hidden>
-          <div class="queue-strip-info">
-            <span class="queue-dot"></span>
-            <span id="queueText">已排队 1 条插队引导消息，将在当前步骤完成后注入</span>
-          </div>
-          <button class="queue-clear-btn" id="btnClearQueue" type="button">清空队列</button>
-        </div>
-
-        <div class="composer-box">
-          <div class="attach-strip" id="attachStrip"></div>
-          <textarea id="inputBox" rows="1" placeholder="输入指令或问题…（运行中继续输入并回车即可中途插队引导）"></textarea>
-
-          <div class="composer-bar">
-            <div class="composer-left">
-              <input type="file" id="fileInput" multiple accept="image/*,.txt,.md,.json,.go,.py,.js,.ts" hidden>
-              <button class="composer-tool-btn" id="btnAttach" type="button" title="添加附件">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
-              </button>
-
-              <!-- 权限模式三态选择器 -->
-              <div class="perm-switch" id="permSwitch" title="切换工具执行权限策略">
-                <button class="perm-opt" data-perm="readonly" type="button">只读</button>
-                <button class="perm-opt active" data-perm="ask" type="button">询问</button>
-                <button class="perm-opt" data-perm="auto" type="button">自动</button>
-              </div>
-
-              <!-- 模型选择器 (向上弹出 Popover) -->
-              <div class="model-picker-wrap">
-                <button class="model-trigger" id="btnModelPicker" type="button" title="切换推理模型">
-                  <span class="model-dot"></span>
-                  <span id="modelName">未配置模型</span>
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="18 15 12 9 6 15"/></svg>
+        <div class="chat-scroll" id="chatScroll">
+          <div class="chat-container" id="chatContainer">
+            <section class="welcome" id="welcomeScreen">
+              <div class="welcome-eyebrow">GoAgent IDE · Agentic Workspace</div>
+              <h1 class="welcome-title">想一起构建或排查什么？</h1>
+              <p class="welcome-sub">输入 <code>@文件名</code> 引用工作区文件，输入 <code>/</code> 使用快捷指令，运行中随时插队引导。</p>
+              <div class="quick-grid">
+                <button class="quick-card" data-prompt="用 find_files 和 grep_search 梳理当前项目的核心架构与模块分工。">
+                  <div class="quick-title">代码库架构导览</div>
+                  <div class="quick-desc">自动检索项目文件并汇总核心链路</div>
                 </button>
-                <div class="model-popover" id="modelPopover" hidden>
-                  <div class="popover-title">选择或输入模型</div>
-                  <div class="model-list" id="modelList"></div>
-                  <div class="model-custom">
-                    <input type="text" id="customModelInput" placeholder="输入自定义模型名回车…">
+                <button class="quick-card" data-prompt="帮我运行 go test ./... 并分析所有测试结果。">
+                  <div class="quick-title">运行全量测试</div>
+                  <div class="quick-desc">审批后执行受控测试并解读报告</div>
+                </button>
+                <button class="quick-card" data-prompt="请先使用 update_steps 制定 4 步计划，然后检查 server/ 和 agent/ 是否有潜在边界问题。">
+                  <div class="quick-title">带任务清单的深度巡检</div>
+                  <div class="quick-desc">实时展示 Live Task Checklist 推进进度</div>
+                </button>
+                <button class="quick-card" data-prompt="检索本地知识库，说明 GoAgent 的工具安全与权限机制。">
+                  <div class="quick-title">知识库检索问答</div>
+                  <div class="quick-desc">按需调用 search_knowledge 获取依据</div>
+                </button>
+              </div>
+            </section>
+          </div>
+          <button class="scroll-bottom-btn" id="btnScrollBottom" type="button" hidden title="回到底部">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14"/><path d="M19 12l-7 7-7-7"/></svg>
+          </button>
+        </div>
+
+        <!-- 底部控制台 -->
+        <div class="composer-wrap">
+          <!-- 悬浮审批条 -->
+          <div class="confirm-bar" id="confirmBar" hidden>
+            <div class="confirm-bar-head">
+              <span class="confirm-badge">需要审批</span>
+              <code class="confirm-bar-tool" id="confirmToolName"></code>
+              <span class="confirm-bar-hint">确认后执行</span>
+            </div>
+            <pre class="confirm-bar-args" id="confirmToolArgs"></pre>
+            <div class="confirm-bar-foot">
+              <input type="text" id="confirmDenyReason" placeholder="拒绝原因（可选）">
+              <div class="confirm-bar-btns">
+                <button class="danger-btn" id="btnDenyTool" type="button">拒绝</button>
+                <button class="ghost-btn" id="btnApproveOnce" type="button">允许本次</button>
+                <button class="primary-btn" id="btnApproveAlways" type="button">本会话始终允许</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 中途插队队列条 -->
+          <div class="queue-strip" id="queueStrip" hidden>
+            <div class="queue-strip-info">
+              <span class="queue-dot"></span>
+              <span id="queueText">已排队 1 条插队消息</span>
+            </div>
+            <button class="queue-clear-btn" id="btnClearQueue" type="button">清空</button>
+          </div>
+
+          <!-- @文件 / /命令 自动补全浮层 -->
+          <div class="mention-popover" id="mentionPopover" hidden></div>
+
+          <div class="composer-box">
+            <div class="attach-strip" id="attachStrip"></div>
+            <textarea id="inputBox" rows="1" placeholder="输入指令…（@ 引用文件 · / 快捷命令 · 运行中可直接插队）"></textarea>
+
+            <div class="composer-bar">
+              <div class="composer-left">
+                <input type="file" id="fileInput" multiple accept="image/*,.txt,.md,.json,.go,.py,.js,.ts" hidden>
+                <button class="composer-tool-btn" id="btnAttach" type="button" title="添加附件">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                </button>
+
+                <div class="perm-switch" id="permSwitch" title="切换执行权限模式">
+                  <button class="perm-opt" data-perm="readonly" type="button">只读</button>
+                  <button class="perm-opt active" data-perm="ask" type="button">询问</button>
+                  <button class="perm-opt" data-perm="auto" type="button">自动</button>
+                </div>
+
+                <div class="model-picker-wrap">
+                  <button class="model-trigger" id="btnModelPicker" type="button">
+                    <span class="model-dot"></span>
+                    <span id="modelName">未配置模型</span>
+                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="18 15 12 9 6 15"/></svg>
+                  </button>
+                  <div class="model-popover" id="modelPopover" hidden>
+                    <div class="popover-title">切换模型</div>
+                    <div class="model-list" id="modelList"></div>
+                    <div class="model-custom">
+                      <input type="text" id="customModelInput" placeholder="输入模型名回车…">
+                    </div>
                   </div>
                 </div>
               </div>
-            </div>
 
-            <div class="composer-right">
-              <button class="stop-btn" id="btnStop" type="button" hidden title="停止当前生成">
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>
-                <span>停止</span>
-              </button>
-              <button class="send-btn" id="btnSend" type="button" title="发送 / 运行中插队">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
-              </button>
+              <div class="composer-right">
+                <button class="stop-btn" id="btnStop" type="button" hidden>
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>
+                  <span>停止</span>
+                </button>
+                <button class="send-btn" id="btnSend" type="button" title="发送">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+                </button>
+              </div>
             </div>
           </div>
         </div>
-      </div>
+      </main>
+
+      <!-- 3. 右栏：Workspace Workbench（代码预览 / Git Diff / 工具权限指标配置） -->
+      <aside class="right-workbench collapsed" id="rightWorkbench">
+        <div class="wb-head">
+          <div class="wb-tabs">
+            <button class="wb-tab active" data-wb="preview">代码 / Diff</button>
+            <button class="wb-tab" data-wb="tools">工具</button>
+            <button class="wb-tab" data-wb="permissions">权限</button>
+            <button class="wb-tab" data-wb="metrics">指标</button>
+            <button class="wb-tab" data-wb="config">知识库 &amp; 提示词</button>
+          </div>
+          <button class="panel-icon-btn" id="btnCloseRight" title="收起工作台">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+
+        <div class="wb-body">
+          <!-- Preview / Diff Pane -->
+          <div class="wb-pane active" id="wb-preview">
+            <div class="preview-toolbar">
+              <span class="preview-path" id="previewPath">在左侧点击文件或 Git 变更即可在此预览</span>
+              <button class="ghost-btn" id="btnCiteFile" type="button" hidden>@ 引用到对话</button>
+            </div>
+            <div class="preview-content" id="previewContent">
+              <div class="preview-empty">暂无打开的文件或 Diff</div>
+            </div>
+          </div>
+
+          <!-- Tools Pane -->
+          <div class="wb-pane" id="wb-tools"></div>
+
+          <!-- Permissions Pane -->
+          <div class="wb-pane" id="wb-permissions">
+            <div class="form-group">
+              <label>执行权限模式</label>
+              <div class="perm-cards" id="drawerPermCards">
+                <button class="perm-card" data-perm="readonly" type="button">
+                  <div class="perm-card-title">只读模式 (Read-Only)</div>
+                  <div class="perm-card-desc">拦截所有写入文件与命令执行工具，仅允许分析与检索。</div>
+                </button>
+                <button class="perm-card active" data-perm="ask" type="button">
+                  <div class="perm-card-title">人工审批 (Ask)</div>
+                  <div class="perm-card-desc">高风险操作悬浮条审批，支持单次放行或本会话始终允许。</div>
+                </button>
+                <button class="perm-card" data-perm="auto" type="button">
+                  <div class="perm-card-title">自动放行 (Auto)</div>
+                  <div class="perm-card-desc">跳过人工确认，高风险工具直接执行。</div>
+                </button>
+              </div>
+            </div>
+            <div class="form-group">
+              <div class="pane-toolbar">
+                <label>本会话已免审批白名单</label>
+                <button class="ghost-btn" id="btnClearAllowlist" type="button">重置</button>
+              </div>
+              <div id="allowlistBox" class="tag-cloud"></div>
+            </div>
+            <div class="form-group">
+              <label>受控高风险工具</label>
+              <div id="riskyToolsBox" class="tag-cloud"></div>
+            </div>
+          </div>
+
+          <!-- Metrics Pane -->
+          <div class="wb-pane" id="wb-metrics">
+            <div class="pane-toolbar">
+              <span class="pane-sub">运行时可观测性指标</span>
+              <button class="ghost-btn" id="btnRefreshMetrics" type="button">刷新</button>
+            </div>
+            <div id="metricsContent"></div>
+          </div>
+
+          <!-- Config (RAG + Prompt) Pane -->
+          <div class="wb-pane" id="wb-config">
+            <div class="form-group">
+              <label for="ragDirInput">本地知识库目录</label>
+              <div class="inline-row">
+                <input type="text" id="ragDirInput" placeholder="留空默认 ./knowledge">
+                <button class="primary-btn" id="confirmRagSave" type="button">重建索引</button>
+              </div>
+            </div>
+            <div class="form-group" style="margin-top: 12px;">
+              <label for="promptTextarea">系统提示词 (System Prompt)</label>
+              <textarea id="promptTextarea" rows="12" placeholder="输入系统提示词…"></textarea>
+              <div class="form-actions">
+                <button class="primary-btn" id="confirmPromptSave" type="button">保存提示词</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </aside>
     </div>
+
+    <!-- 底部 24px IDE 状态栏 -->
+    <footer class="statusbar">
+      <div class="status-left">
+        <span class="sb-item" id="sbWorkdir">workspace</span>
+        <span class="sb-sep">|</span>
+        <span class="sb-item" id="sbPerm">权限: Ask</span>
+      </div>
+      <div class="status-right">
+        <span class="sb-item" id="sbRag">RAG: 关闭</span>
+        <span class="sb-sep">|</span>
+        <span class="sb-item" id="sbTools">工具: 0</span>
+        <span class="sb-sep">|</span>
+        <span class="sb-item" id="sbTokens">Tokens: 0</span>
+      </div>
+    </footer>
   </div>
 
-  <!-- 右侧滑出检查器抽屉 -->
-  <div class="drawer-backdrop" id="drawerBackdrop" hidden></div>
-  <aside class="inspector-drawer" id="inspectorDrawer" aria-hidden="true">
-    <div class="drawer-head">
-      <div class="drawer-tabs" role="tablist">
-        <button class="drawer-tab active" data-tab="tools">工具</button>
-        <button class="drawer-tab" data-tab="permissions">权限</button>
-        <button class="drawer-tab" data-tab="metrics">指标</button>
-        <button class="drawer-tab" data-tab="rag">知识库</button>
-        <button class="drawer-tab" data-tab="prompt">提示词</button>
-      </div>
-      <button class="icon-btn" id="btnCloseDrawer" title="关闭 (Esc)">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
-      </button>
-    </div>
-
-    <div class="drawer-body">
-      <div class="drawer-pane active" id="pane-tools"></div>
-
-      <div class="drawer-pane" id="pane-permissions">
-        <div class="form-group">
-          <label>执行权限模式</label>
-          <div class="perm-cards" id="drawerPermCards">
-            <button class="perm-card" data-perm="readonly" type="button">
-              <div class="perm-card-title">只读模式 (Read-Only)</div>
-              <div class="perm-card-desc">拦截所有写入文件与命令执行工具，仅允许分析与检索。</div>
-            </button>
-            <button class="perm-card active" data-perm="ask" type="button">
-              <div class="perm-card-title">人工审批 (Ask)</div>
-              <div class="perm-card-desc">高风险操作弹窗审批，支持单次放行或本会话始终允许。</div>
-            </button>
-            <button class="perm-card" data-perm="auto" type="button">
-              <div class="perm-card-title">自动放行 (Auto)</div>
-              <div class="perm-card-desc">跳过人工确认，高风险工具直接执行（适合受控沙箱任务）。</div>
-            </button>
-          </div>
-        </div>
-        <div class="form-group">
-          <div class="pane-toolbar">
-            <label>本会话已免审批白名单</label>
-            <button class="ghost-btn" id="btnClearAllowlist" type="button">清空重置</button>
-          </div>
-          <div id="allowlistBox" class="tag-cloud"></div>
-        </div>
-        <div class="form-group">
-          <label>受控高风险工具集合</label>
-          <div id="riskyToolsBox" class="tag-cloud"></div>
-        </div>
-      </div>
-
-      <div class="drawer-pane" id="pane-metrics">
-        <div class="pane-toolbar">
-          <span class="pane-sub">实时运行时统计</span>
-          <button class="ghost-btn" id="btnRefreshMetrics" type="button">刷新</button>
-        </div>
-        <div id="metricsContent"></div>
-      </div>
-
-      <div class="drawer-pane" id="pane-rag">
-        <div class="form-group">
-          <label for="ragDirInput">本地知识库目录路径</label>
-          <input type="text" id="ragDirInput" placeholder="留空默认使用 ./knowledge">
-          <p class="form-hint">支持递归扫描目录下的 .md / .txt 文件，由 search_knowledge 工具按需检索。</p>
-        </div>
-        <div class="form-actions">
-          <button class="primary-btn" id="confirmRagSave" type="button">保存并重建索引</button>
-        </div>
-      </div>
-
-      <div class="drawer-pane" id="pane-prompt">
-        <div class="form-group">
-          <label for="promptTextarea">系统提示词 (System Prompt)</label>
-          <textarea id="promptTextarea" rows="14" placeholder="输入系统提示词…"></textarea>
-          <p class="form-hint">保存后立即同步更新当前会话的 system 上下文。</p>
-        </div>
-        <div class="form-actions">
-          <button class="primary-btn" id="confirmPromptSave" type="button">保存提示词</button>
-        </div>
-      </div>
-    </div>
-  </aside>
-
-  <!-- 轻量确认类弹窗：新建会话 / 删除会话 -->
+  <!-- 新建 / 删除确认弹窗 -->
   <div class="modal-overlay" id="newSessionModal" hidden>
     <div class="modal-card">
       <div class="modal-head">新建对话</div>
       <div class="modal-body">
         <label for="newSessionTitleInput">会话标题</label>
-        <input type="text" id="newSessionTitleInput" placeholder="例如：Go 并发架构评审">
+        <input type="text" id="newSessionTitleInput" placeholder="例如：核心引擎重构">
       </div>
       <div class="modal-foot">
         <button class="ghost-btn" data-close="newSessionModal" type="button">取消</button>
@@ -329,7 +353,7 @@
     <div class="modal-card">
       <div class="modal-head">删除会话</div>
       <div class="modal-body">
-        <p class="modal-desc" id="deleteModalDesc">确定要删除该会话吗？此操作无法撤销。</p>
+        <p class="modal-desc" id="deleteModalDesc">确定删除该会话吗？</p>
       </div>
       <div class="modal-foot">
         <button class="ghost-btn" data-close="deleteModal" type="button">取消</button>

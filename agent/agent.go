@@ -66,6 +66,16 @@ type Agent struct {
 	// OnInputInjected 在运行中途排队消息被注入上下文时回调，供 SSE 通知前端。
 	OnInputInjected func(in QueuedInput)
 
+	// OnReasoningChunk 收到推理模型（reasoning_content）增量时实时回调。
+	OnReasoningChunk func(chunk string)
+
+	// OnStepsUpdate 任务步骤清单更新时回调，供 UI 展示 Live Task Checklist。
+	OnStepsUpdate func(steps []TaskStep)
+
+	// 任务步骤清单
+	stepsMu      sync.RWMutex
+	CurrentSteps []TaskStep
+
 	// 高风险工具集合（需要人工确认）；nil 表示用默认集合。
 	riskyTools map[string]bool
 
@@ -149,6 +159,7 @@ func (a *Agent) EnableMemorySupport(dir string) error {
 	// 创建默认会话
 	a.CurrentSession = store.Create("默认会话")
 	a.tokensUsed = 0
+	a.ClearSteps()
 	if len(a.CurrentSession.Messages) > 0 {
 		a.Messages = append(a.Messages, a.CurrentSession.Messages...)
 	}
@@ -164,6 +175,7 @@ func (a *Agent) NewSession(title string) error {
 	}
 	a.CurrentSession = a.MemoryStore.Create(title)
 	a.tokensUsed = 0
+	a.ClearSteps()
 	a.Messages = []Message{
 		{
 			Role:    "system",
@@ -194,6 +206,7 @@ func (a *Agent) SwitchSession(id string) error {
 	}
 	a.CurrentSession = s
 	a.tokensUsed = 0
+	a.ClearSteps()
 	a.Messages = []Message{}
 	if len(s.Messages) > 0 {
 		a.Messages = append(a.Messages, s.Messages...)
@@ -398,6 +411,9 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 	}
 	hardCap := maxSteps * 2
 	for i := 0; i < maxSteps; i++ {
+		if a.TokenBudget > 0 && a.tokensUsed >= a.TokenBudget {
+			return "", fmt.Errorf("会话 token 预算已用尽（预算 %d，已用 %d），请调大 TOKEN_BUDGET 或精简上下文", a.TokenBudget, a.tokensUsed)
+		}
 		reply, err := a.sendMessageStream(ctx, func(chunk string) {
 			full.WriteString(chunk)
 			if onChunk != nil {
@@ -470,6 +486,10 @@ func NewAgent() *Agent {
 	}
 	model := strings.TrimSpace(os.Getenv("MODEL"))
 	models := parseAvailableModels(model, os.Getenv("MODELS"))
+	tokenBudget, _ := strconv.ParseInt(os.Getenv("TOKEN_BUDGET"), 10, 64)
+	if tokenBudget < 0 {
+		tokenBudget = 0
+	}
 	return &Agent{
 		SystemPrompt:     systemPrompt,
 		Model:            model,
@@ -479,6 +499,7 @@ func NewAgent() *Agent {
 		MaxStep:          maxStep,
 		MaxHistory:       20,
 		MaxContextTokens: 24000,
+		TokenBudget:      tokenBudget,
 		PermissionMode:   PermissionAsk,
 		sessionAllowed:   make(map[string]bool),
 		Messages: []Message{
@@ -698,4 +719,29 @@ func (a *Agent) EstimateContextTokens() int {
 	a.runMu.Lock()
 	defer a.runMu.Unlock()
 	return estimateMessagesTokens(a.Messages)
+}
+
+func (a *Agent) setSteps(steps []TaskStep) {
+	cp := make([]TaskStep, len(steps))
+	copy(cp, steps)
+	a.stepsMu.Lock()
+	a.CurrentSteps = cp
+	a.stepsMu.Unlock()
+	if a.OnStepsUpdate != nil {
+		a.OnStepsUpdate(cp)
+	}
+}
+
+// GetSteps 返回当前任务步骤清单副本。
+func (a *Agent) GetSteps() []TaskStep {
+	a.stepsMu.RLock()
+	defer a.stepsMu.RUnlock()
+	cp := make([]TaskStep, len(a.CurrentSteps))
+	copy(cp, a.CurrentSteps)
+	return cp
+}
+
+// ClearSteps 清空当前任务步骤清单。
+func (a *Agent) ClearSteps() {
+	a.setSteps(nil)
 }
