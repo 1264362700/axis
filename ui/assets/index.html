@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>GoAgent IDE</title>
+  <title>枢 AXIS · Agentic Workspace</title>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -15,24 +15,21 @@
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="2.5"/><path d="M9 3v18"/></svg>
         </button>
         <div class="brand-inline">
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none">
-            <defs>
-              <linearGradient id="agLogo" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
-                <stop offset="0%" stop-color="#818cf8"/>
-                <stop offset="100%" stop-color="#22d3ee"/>
-              </linearGradient>
-            </defs>
-            <path d="M12 2L20.5 7V17L12 22L3.5 17V7L12 2Z" stroke="url(#agLogo)" stroke-width="1.9" fill="rgba(99,102,241,0.12)"/>
-            <path d="M12 7.5L16 9.8V14.2L12 16.5L8 14.2V9.8L12 7.5Z" fill="url(#agLogo)"/>
-          </svg>
-          <span class="brand-name">GoAgent</span>
-          <span class="mode-tag" id="modeBadge">IDE</span>
+          <span class="brand-mark" aria-hidden="true"></span>
+          <span class="brand-name">AXIS</span>
+          <span class="brand-cn">枢</span>
+          <span class="mode-tag" id="modeBadge">WEB</span>
         </div>
         <span class="sep-slash">/</span>
         <span class="session-crumb" id="currentSessionTitle">默认会话</span>
       </div>
 
       <div class="titlebar-right">
+        <div class="app-window-slot cap-off" data-cap="native-window" aria-label="窗口控制">
+          <button class="win-btn" id="winMinimize" type="button" title="最小化"><span>−</span></button>
+          <button class="win-btn" id="winMaximize" type="button" title="最大化"><span>□</span></button>
+          <button class="win-btn win-close" id="winClose" type="button" title="关闭"><span>×</span></button>
+        </div>
         <div class="ctx-pill" title="当前上下文窗口估算用量">
           <span class="ctx-bar"><span class="ctx-fill" id="ctxFill"></span></span>
           <span id="ctxText">0 / 24k</span>
@@ -69,6 +66,11 @@
         </nav>
 
         <aside class="left-panel">
+          <div class="workspace-switcher cap-off" data-cap="host-fs">
+            <span class="ws-label">本地工作区</span>
+            <span class="ws-path" id="wsPath">—</span>
+            <button class="ws-btn" id="btnSwitchWorkspace" type="button" title="切换工作区目录（需桌面桥接）">切换</button>
+          </div>
           <!-- View 1: Sessions -->
           <div class="left-view active" id="view-sessions">
             <div class="panel-head">
@@ -106,6 +108,7 @@
 
       <!-- 2. 中栏：Agent 对话 + Live Steps + Composer -->
       <main class="center-pane">
+        <div class="session-tabs cap-off" data-cap="app-extra" id="sessionTabs" aria-label="会话标签"></div>
         <!-- Live Task Checklist -->
         <div class="live-steps-bar" id="liveStepsBar" hidden>
           <div class="live-steps-head" id="liveStepsToggle">
@@ -118,9 +121,10 @@
         <div class="chat-scroll" id="chatScroll">
           <div class="chat-container" id="chatContainer">
             <section class="welcome" id="welcomeScreen">
-              <div class="welcome-eyebrow">GoAgent IDE · Agentic Workspace</div>
+              <div class="welcome-mark" aria-hidden="true"></div>
+              <div class="welcome-eyebrow">AXIS · 枢 · Agentic Workspace</div>
               <h1 class="welcome-title">想一起构建或排查什么？</h1>
-              <p class="welcome-sub">输入 <code>@文件名</code> 引用工作区文件，输入 <code>/</code> 使用快捷指令，运行中随时插队引导。</p>
+              <p class="welcome-sub">输入 <code>@文件名</code> 引用工作区文件，输入 <code>/</code> 使用快捷指令，<code>Ctrl+Shift+P</code> 打开命令面板，运行中随时插队引导。</p>
               <div class="quick-grid">
                 <button class="quick-card" data-prompt="用 find_files 和 grep_search 梳理当前项目的核心架构与模块分工。">
                   <div class="quick-title">代码库架构导览</div>
@@ -134,7 +138,7 @@
                   <div class="quick-title">带任务清单的深度巡检</div>
                   <div class="quick-desc">实时展示 Live Task Checklist 推进进度</div>
                 </button>
-                <button class="quick-card" data-prompt="检索本地知识库，说明 GoAgent 的工具安全与权限机制。">
+                <button class="quick-card" data-prompt="检索本地知识库，说明 AXIS 的工具安全与权限机制。">
                   <div class="quick-title">知识库检索问答</div>
                   <div class="quick-desc">按需调用 search_knowledge 获取依据</div>
                 </button>
@@ -234,6 +238,9 @@
             <button class="wb-tab" data-wb="permissions">权限</button>
             <button class="wb-tab" data-wb="metrics">指标</button>
             <button class="wb-tab" data-wb="config">知识库 &amp; 提示词</button>
+            <button class="wb-tab" data-wb="extensions">扩展</button>
+            <button class="wb-tab" data-wb="tasks">任务</button>
+            <button class="wb-tab" data-wb="settings">设置</button>
           </div>
           <button class="panel-icon-btn" id="btnCloseRight" title="收起工作台">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
@@ -296,6 +303,15 @@
             <div id="metricsContent"></div>
           </div>
 
+          <!-- Extensions Pane：能力即插件（参考 DeepSeek Harness） -->
+          <div class="wb-pane" id="wb-extensions"></div>
+
+          <!-- Task Center Pane：任务进度 / 本地历史 / 审批复核 -->
+          <div class="wb-pane" id="wb-tasks"></div>
+
+          <!-- Settings Pane -->
+          <div class="wb-pane" id="wb-settings"></div>
+
           <!-- Config (RAG + Prompt) Pane -->
           <div class="wb-pane" id="wb-config">
             <div class="form-group">
@@ -317,12 +333,14 @@
       </aside>
     </div>
 
-    <!-- 底部 24px IDE 状态栏 -->
+    <!-- 底部状态栏 -->
     <footer class="statusbar">
       <div class="status-left">
         <span class="sb-item" id="sbWorkdir">workspace</span>
         <span class="sb-sep">|</span>
         <span class="sb-item" id="sbPerm">权限: Ask</span>
+        <span class="sb-sep">|</span>
+        <span class="sb-item" id="sbHost">沙箱</span>
       </div>
       <div class="status-right">
         <span class="sb-item" id="sbRag">RAG: 关闭</span>
@@ -360,6 +378,23 @@
         <button class="danger-btn" id="confirmDeleteSession" type="button">删除</button>
       </div>
     </div>
+  </div>
+
+  <!-- 命令面板：web / app 共用，宿主命令按能力表过滤 -->
+  <div class="modal-overlay cmd-overlay" id="commandPalette" hidden>
+    <div class="cmd-card">
+      <div class="cmd-head">
+        <span class="cmd-title">命令面板</span>
+        <span class="kbd cmd-kbd">Ctrl+Shift+P</span>
+        <input type="text" id="cmdInput" placeholder="搜索命令…" autocomplete="off" spellcheck="false">
+      </div>
+      <div class="cmd-list" id="cmdList"></div>
+      <div class="cmd-foot"><span>↑↓ 选择 · Enter 执行 · Esc 关闭</span><span id="cmdCount">0 条</span></div>
+    </div>
+  </div>
+
+  <div class="drop-overlay" id="dropOverlay" hidden>
+    <div class="drop-card"><div class="drop-mark" aria-hidden="true"></div><div>松开以添加附件</div><span>web / app 均走上传通道</span></div>
   </div>
 
   <div class="toast-container" id="toastContainer"></div>

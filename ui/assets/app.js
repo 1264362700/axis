@@ -538,6 +538,9 @@
     if (tabName === 'permissions') renderPermissionsPane();
     if (tabName === 'metrics') refreshMetrics();
     if (tabName === 'config') { loadRagDir(); loadPrompt(); }
+    if (tabName === 'extensions') Extensions.render();
+    if (tabName === 'tasks') TaskCenter.render();
+    if (tabName === 'settings') Settings.render();
   }
   document.querySelectorAll('.wb-tab').forEach((btn) => {
     btn.addEventListener('click', () => openWorkbenchTab(btn.getAttribute('data-wb')));
@@ -826,7 +829,7 @@
   async function loadMeta() {
     try {
       const meta = await apiJSON('/api/meta');
-      $('modeBadge').textContent = meta.mode === 'desktop' ? 'Desktop' : 'IDE';
+      Platform.init(meta.mode || 'web');
       $('sbWorkdir').textContent = meta.workdir || 'workspace';
       state.currentModel = meta.model || '';
       state.models = meta.models || [];
@@ -842,7 +845,6 @@
   function updateRagBadge(rag) {
     if (!rag) return;
     const txt = rag.enable ? `RAG · ${rag.chunks} 片段` : 'RAG 关闭';
-    $('ragText').textContent = txt;
     $('sbRag').textContent = txt;
   }
   function updateMetricsBadge(m) { if (m) $('sbTokens').textContent = `Tokens: ${m.total_tokens || 0}`; }
@@ -919,6 +921,7 @@
       });
       list.appendChild(item);
     });
+    SessionTabs.render();
   }
   async function loadSessionMessages(id) {
     if (!id) return;
@@ -999,6 +1002,7 @@
     try {
       const res = await apiJSON('/api/confirm', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ confirm_id: confirmId, approved, reason, always_allow: alwaysAllow }) });
       if (res.session_allowed) state.sessionAllowed = res.session_allowed;
+      TaskCenter.recordApproval(confirmId, approved, alwaysAllow, reason);
     } catch {}
   }
   $('btnApproveOnce').addEventListener('click', () => submitConfirm(true, false));
@@ -1130,15 +1134,340 @@
   });
 
   document.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); triggerNewSessionModal(); }
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'p') { e.preventDefault(); CmdPalette.toggle(); }
+    else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); triggerNewSessionModal(); }
     else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') { e.preventDefault(); $('leftDock').classList.toggle('collapsed'); }
     else if (e.key === 'Escape') {
-      hideMentionPopover(); $('modelPopover').hidden = true;
+      hideMentionPopover(); $('modelPopover').hidden = true; CmdPalette.close();
       ['newSessionModal', 'deleteModal'].forEach((id) => { if (!$(id).hidden) closeModal(id); });
     }
   });
 
+  /* ============================================================
+   * AXIS · 平台能力层与扩展体系（阶段 0–3）
+   * 设计约束：
+   *  1) 唯一平台判定源是 Platform.cap，组件用 data-cap 声明所需能力；
+   *  2) 禁止在业务函数里散落 if (desktop)；
+   *  3) 宿主原生动作统一走 HostBridge，未接桥接时给出明确反馈；
+   *  4) 全部逻辑内聚在 ui/assets 内，不改动任何 Go 代码。
+   * 功能取向参考 DeepSeek Harness：能力即插件、聊天式创造模式、
+   * 任务进度可回看、审批可复核——但只做前端能自洽的部分，不伪造后端状态。
+   * ============================================================ */
+
+  const Platform = {
+    mode: 'web',
+    cap: {},
+    init(mode) {
+      this.mode = mode === 'desktop' ? 'desktop' : 'web';
+      const app = this.mode === 'desktop';
+      this.cap = {
+        hostFS: app,
+        nativeWindow: app,
+        appExtra: app,
+        allowShell: app,
+        unrestrictedFS: app,
+        hostBridge: HostBridge.available,
+      };
+      document.documentElement.dataset.platform = this.mode;
+      $('modeBadge').textContent = app ? 'DESKTOP' : 'WEB';
+      $('sbHost').textContent = app ? '本地宿主' : '沙箱模式';
+      $('wsPath').textContent = $('sbWorkdir').textContent || '—';
+      document.querySelectorAll('[data-cap]').forEach((el) => {
+        const need = (el.dataset.cap || '').split(/\s+/).filter(Boolean);
+        const on = need.every((k) => !!this.cap[k]);
+        el.classList.toggle('cap-off', !on);
+        el.setAttribute('aria-hidden', String(!on));
+      });
+    },
+  };
+
+  const HostBridge = {
+    available: !!(window.runtime || window.wails || window.go),
+    bind() {
+      const map = { winMinimize: 'window.minimize', winMaximize: 'window.maximize', winClose: 'window.close' };
+      Object.keys(map).forEach((id) => {
+        const el = $(id);
+        if (el) el.addEventListener('click', () => this.call(map[id]));
+      });
+      const ws = $('btnSwitchWorkspace');
+      if (ws) ws.addEventListener('click', () => this.call('workspace.pick'));
+    },
+    call(action) {
+      if (!this.available) {
+        toast('需要桌面桥接（阶段 4）才能调用：' + action, 'info');
+        return Promise.resolve({ ok: false });
+      }
+      try {
+        const rt = window.runtime || window.wails || window.go;
+        if (rt && typeof rt.Call === 'function') return rt.Call(action);
+        if (rt && typeof rt[action] === 'function') return rt[action]();
+      } catch (e) { toast('宿主调用失败：' + e.message, 'error'); }
+      return Promise.resolve({ ok: false });
+    },
+  };
+
+  const CmdPalette = {
+    filtered: [],
+    active: 0,
+    opened: false,
+    build() {
+      const wb = (id, label) => ({ name: '工作台：' + label, hint: 'Workbench', run: () => openWorkbenchTab(id) });
+      const view = (id, label) => ({
+        name: '左栏：' + label, hint: 'View',
+        run: () => { const b = document.querySelector('.act-btn[data-view="' + id + '"]'); if (b) b.click(); },
+      });
+      return [
+        { name: '新建会话', hint: 'Ctrl+K', run: () => triggerNewSessionModal() },
+        { name: '切换深 / 浅主题', hint: '外观', run: () => applyTheme(state.theme === 'dark' ? 'light' : 'dark') },
+        { name: '权限：只读', hint: 'Read-Only', run: () => setPermissionMode('readonly') },
+        { name: '权限：人工审批', hint: 'Ask', run: () => setPermissionMode('ask') },
+        { name: '权限：自动放行', hint: 'Auto', run: () => setPermissionMode('auto') },
+        view('sessions', '会话列表'), view('explorer', '资源管理器'), view('changes', '源码变更'),
+        wb('preview', '代码 / Diff'), wb('tools', '工具'), wb('permissions', '权限'),
+        wb('metrics', '指标'), wb('config', '知识库与提示词'), wb('extensions', '扩展'),
+        wb('tasks', '任务中心'), wb('settings', '设置'),
+        { name: '刷新文件树', hint: 'Explorer', run: () => loadFileTree() },
+        { name: '刷新 Git 变更', hint: 'Changes', run: () => loadChanges() },
+        { name: '刷新运行指标', hint: 'Metrics', run: () => refreshMetrics() },
+        { name: '清空插队队列', hint: 'Queue', run: async () => { try { await apiJSON('/api/chat/queue', { method: 'DELETE' }); updateQueueUI(0); } catch {} } },
+        { name: '扩展：生成一个新插件方案', hint: '创造模式', run: () => Extensions.createPrompt() },
+        { name: '添加附件', hint: '上传', run: () => $('fileInput').click() },
+        { name: '切换工作区目录', hint: '桌面', cap: 'host-fs', run: () => HostBridge.call('workspace.pick') },
+        { name: '窗口：最小化', hint: '桌面', cap: 'native-window', run: () => HostBridge.call('window.minimize') },
+        { name: '窗口：最大化', hint: '桌面', cap: 'native-window', run: () => HostBridge.call('window.maximize') },
+        { name: '关于 枢 / AXIS', hint: '品牌', run: () => toast('枢 / AXIS · 以循环为轴，编排工具、子代理与记忆', 'info') },
+      ];
+    },
+    bind() {
+      const input = $('cmdInput');
+      input.addEventListener('input', () => { this.active = 0; this.render(); });
+      input.addEventListener('keydown', (e) => {
+        e.stopPropagation();
+        if (e.key === 'ArrowDown') { e.preventDefault(); this.active = Math.min(this.active + 1, this.filtered.length - 1); this.render(); }
+        else if (e.key === 'ArrowUp') { e.preventDefault(); this.active = Math.max(this.active - 1, 0); this.render(); }
+        else if (e.key === 'Enter') { e.preventDefault(); this.exec(this.active); }
+        else if (e.key === 'Escape') { e.preventDefault(); this.close(); }
+      });
+      $('commandPalette').addEventListener('click', (e) => { if (e.target.id === 'commandPalette') this.close(); });
+    },
+    toggle() { this.opened ? this.close() : this.show(); },
+    show() {
+      const box = $('commandPalette');
+      box.hidden = false; this.opened = true; this.active = 0;
+      $('cmdInput').value = ''; this.render();
+      setTimeout(() => $('cmdInput').focus(), 20);
+    },
+    close() { $('commandPalette').hidden = true; this.opened = false; },
+    render() {
+      const q = ($('cmdInput').value || '').trim().toLowerCase();
+      this.filtered = this.build().filter((c) => !q || (c.name + ' ' + (c.hint || '')).toLowerCase().includes(q));
+      if (this.active >= this.filtered.length) this.active = Math.max(0, this.filtered.length - 1);
+      const list = $('cmdList');
+      list.innerHTML = this.filtered.length
+        ? this.filtered.map((c, i) => {
+            const off = c.cap && !Platform.cap[c.cap];
+            return `<div class="cmd-item ${i === this.active ? 'active' : ''} ${off ? 'off' : ''}" data-idx="${i}"><span class="cmd-name">${escapeHtml(c.name)}</span><span class="cmd-hint">${escapeHtml(off ? '需桌面端' : (c.hint || ''))}</span></div>`;
+          }).join('')
+        : '<div class="cmd-empty">没有匹配的命令</div>';
+      $('cmdCount').textContent = this.filtered.length + ' 条';
+      list.onclick = (e) => { const row = e.target.closest('.cmd-item'); if (row) this.exec(Number(row.dataset.idx)); };
+    },
+    exec(idx) {
+      const c = this.filtered[idx]; if (!c) return;
+      this.close();
+      if (c.cap && !Platform.cap[c.cap]) { toast('该命令需要桌面端宿主支持（阶段 4 桥接后可用）', 'info'); return; }
+      try { c.run(); TaskCenter.record(c.name); }
+      catch (e) { toast('命令执行失败：' + e.message, 'error'); }
+    },
+  };
+
+  const Extensions = {
+    tools: [],
+    hidden: JSON.parse(localStorage.getItem('axis_ext_hidden') || '[]'),
+    async render() {
+      const el = $('wb-extensions'); if (!el) return;
+      try { const d = await apiJSON('/api/tools'); this.tools = d.tools || []; } catch {}
+      const cards = this.tools.length
+        ? this.tools.map((t) => {
+            const src = /^mcp[_.]/i.test(t.name) ? 'MCP' : /^(sub_?agent|agent_|spawn)/i.test(t.name) ? '子代理' : '内置';
+            const off = this.hidden.includes(t.name);
+            return `<div class="ext-card ${off ? 'off' : ''}">
+              <div class="ext-head"><span class="ext-name">${escapeHtml(t.name)}</span><span class="ext-src">${src}</span>
+              <button class="ext-toggle" data-ext="${escapeHtml(t.name)}" type="button">${off ? '显示' : '隐藏'}</button></div>
+              <div class="ext-desc">${escapeHtml(t.description || '')}</div></div>`;
+          }).join('')
+        : '<div class="pane-sub">暂无已注册工具</div>';
+      el.innerHTML = `
+        <div class="pane-toolbar"><div><div class="section-title">扩展与插件</div><div class="pane-sub">能力即插件 · 开关仅影响本地视图</div></div>
+          <button class="ghost-btn" id="btnRefreshExt" type="button">刷新</button></div>
+        <div class="ext-create">
+          <div class="ext-create-title">创造模式</div>
+          <div class="pane-sub">像聊天一样描述你想要的插件，让 AXIS 给出实现方案</div>
+          <button class="primary-btn" id="btnCreateExt" type="button">生成扩展方案</button>
+        </div>
+        <div class="ext-grid">${cards}</div>`;
+      el.onclick = (e) => {
+        if (e.target.id === 'btnRefreshExt') { this.render(); return; }
+        if (e.target.id === 'btnCreateExt') { this.createPrompt(); return; }
+        const btn = e.target.closest('.ext-toggle');
+        if (btn) {
+          const n = btn.dataset.ext;
+          this.hidden = this.hidden.includes(n) ? this.hidden.filter((x) => x !== n) : this.hidden.concat(n);
+          localStorage.setItem('axis_ext_hidden', JSON.stringify(this.hidden));
+          this.render();
+        }
+      };
+    },
+    createPrompt() {
+      $('inputBox').value = '';
+      insertAtInput('请基于现有 tool.Tool 接口，帮我设计一个新的内置插件：说明用途、入参 JSON schema、执行逻辑、风险等级，以及需要写进 tools_config.json 的配置项。');
+      $('inputBox').focus();
+      toast('已填入创造模式提示词，可修改后发送', 'success');
+    },
+  };
+
+  const TaskCenter = {
+    history: JSON.parse(localStorage.getItem('axis_task_history') || '[]'),
+    approvals: JSON.parse(localStorage.getItem('axis_approvals') || '[]'),
+    record(name) {
+      this.history.unshift({ name, at: new Date().toLocaleTimeString('zh-CN', { hour12: false }) });
+      this.history = this.history.slice(0, 12);
+      localStorage.setItem('axis_task_history', JSON.stringify(this.history));
+    },
+    recordApproval(id, approved, always, reason) {
+      const tool = ($('confirmToolName') && $('confirmToolName').textContent) || '未命名工具';
+      this.approvals.unshift({ tool, approved, always, reason, at: new Date().toLocaleTimeString('zh-CN', { hour12: false }) });
+      this.approvals = this.approvals.slice(0, 12);
+      localStorage.setItem('axis_approvals', JSON.stringify(this.approvals));
+    },
+    currentSteps() {
+      const box = $('liveStepsList'); if (!box) return [];
+      return Array.from(box.querySelectorAll('.live-step-row') || []).map((r) => ({ text: (r.textContent || '').trim(), state: r.className || '' }));
+    },
+    render() {
+      const el = $('wb-tasks'); if (!el) return;
+      const steps = this.currentSteps();
+      const stepHtml = steps.length
+        ? steps.map((s) => `<div class="task-row ${s.state.includes('done') ? 'done' : ''}"><span class="task-dot"></span><span>${escapeHtml(s.text)}</span></div>`).join('')
+        : '<div class="pane-sub">当前没有进行中的任务步骤</div>';
+      const histHtml = this.history.length
+        ? this.history.map((h) => `<div class="task-row"><span class="task-time">${escapeHtml(h.at)}</span><span>${escapeHtml(h.name)}</span></div>`).join('')
+        : '<div class="pane-sub">暂无命令记录</div>';
+      const apprHtml = this.approvals.length
+        ? this.approvals.map((a) => `<div class="task-row"><span class="task-time">${escapeHtml(a.at)}</span><span>${escapeHtml(a.tool)} · ${a.approved ? (a.always ? '本会话放行' : '允许本次') : '已拒绝'}${a.reason ? ' · ' + escapeHtml(a.reason) : ''}</span></div>`).join('')
+        : '<div class="pane-sub">暂无审批记录</div>';
+      el.innerHTML = `
+        <div class="task-block"><div class="section-title">当前任务进度</div><div class="task-list">${stepHtml}</div></div>
+        <div class="task-block"><div class="section-title">本地命令历史</div><div class="task-list">${histHtml}</div>
+          <div class="pane-sub">命令面板执行记录保存在浏览器本地</div></div>
+        <div class="task-block"><div class="section-title">审批复核</div><div class="task-list">${apprHtml}</div></div>`;
+    },
+  };
+
+  const Settings = {
+    stored() { try { return JSON.parse(localStorage.getItem('axis_settings') || '{}'); } catch { return {}; } },
+    save(patch) { const s = Object.assign(this.stored(), patch); localStorage.setItem('axis_settings', JSON.stringify(s)); this.applyStored(s); this.render(); return s; },
+    applyStored(s) {
+      const cfg = s || this.stored();
+      document.documentElement.style.setProperty('--ui-scale', String(cfg.scale || 1));
+      document.documentElement.dataset.reduceMotion = cfg.reduceMotion ? '1' : '0';
+      if (cfg.defaultPerm && state.permissionMode !== cfg.defaultPerm) {
+        apiJSON('/api/permissions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode: cfg.defaultPerm }) })
+          .then((res) => { state.permissionMode = res.mode; renderPermissionUI(); }).catch(() => {});
+      }
+    },
+    render() {
+      const el = $('wb-settings'); if (!el) return;
+      const cfg = this.stored();
+      const scale = Number(cfg.scale || 1);
+      const seg = (key, val, label) => {
+        const cur = key === 'defaultPerm' ? (cfg.defaultPerm || state.permissionMode) : cfg[key];
+        return `<button class="seg-btn ${String(cur) === String(val) ? 'active' : ''}" data-set="${key}" data-val="${val}" type="button">${label}</button>`;
+      };
+      const scaleSeg = (v, label) => `<button class="seg-btn ${scale === v ? 'active' : ''}" data-set="scale" data-val="${v}" type="button">${label}</button>`;
+      const hostOk = HostBridge.available;
+      el.innerHTML = `
+        <div class="settings-group"><div class="section-title">外观</div>
+          <div class="settings-row"><span>主题</span><div class="seg">
+            <button class="seg-btn ${state.theme === 'dark' ? 'active' : ''}" data-theme-set="dark" type="button">深色</button>
+            <button class="seg-btn ${state.theme === 'light' ? 'active' : ''}" data-theme-set="light" type="button">浅色</button></div></div>
+          <div class="settings-row"><span>界面字号</span><div class="seg">${scaleSeg(0.9, '小')}${scaleSeg(1, '标准')}${scaleSeg(1.15, '大')}</div></div>
+          <div class="settings-row"><span>减少动效</span><button class="switch ${cfg.reduceMotion ? 'on' : ''}" data-set="reduceMotion" data-val="${cfg.reduceMotion ? '0' : '1'}" type="button"><span></span></button></div>
+        </div>
+        <div class="settings-group"><div class="section-title">执行</div>
+          <div class="settings-row"><span>默认权限模式</span><div class="seg">${seg('defaultPerm', 'readonly', '只读')}${seg('defaultPerm', 'ask', '询问')}${seg('defaultPerm', 'auto', '自动')}</div></div>
+        </div>
+        <div class="settings-group"><div class="section-title">快捷键</div>
+          <div class="kbd-table"><div><span>命令面板</span><span class="kbd">Ctrl+Shift+P</span></div>
+            <div><span>新建会话</span><span class="kbd">Ctrl+K</span></div>
+            <div><span>切换左栏</span><span class="kbd">Ctrl+B</span></div>
+            <div><span>发送</span><span class="kbd">Enter</span></div>
+            <div><span>引用文件 / 指令</span><span class="kbd">@ / /</span></div></div>
+        </div>
+        <div class="settings-group"><div class="section-title">桌面增强</div>
+          <div class="host-list">
+            <div><span>窗口控制</span><span class="host-badge ${hostOk ? 'ok' : ''}">${hostOk ? '已连接' : '需桥接'}</span></div>
+            <div><span>本地工作区切换</span><span class="host-badge ${hostOk ? 'ok' : ''}">${hostOk ? '已连接' : '需桥接'}</span></div>
+            <div><span>全局快捷键 / 系统托盘</span><span class="host-badge ${hostOk ? 'ok' : ''}">${hostOk ? '已连接' : '需桥接'}</span></div>
+          </div>
+          <div class="pane-sub">当前为纯 UI 模式：能力入口按平台显示，原生动作需阶段 4 的 Wails 桥接。</div>
+        </div>`;
+      el.onclick = (e) => {
+        const b = e.target.closest('button'); if (!b) return;
+        if (b.dataset.themeSet) { applyTheme(b.dataset.themeSet); this.render(); return; }
+        if (!b.dataset.set) return;
+        let val = b.dataset.val;
+        if (b.dataset.set === 'scale') val = Number(val);
+        else if (b.dataset.set === 'reduceMotion') val = val === '1';
+        this.save({ [b.dataset.set]: val });
+        if (b.dataset.set === 'defaultPerm') setPermissionMode(String(val));
+      };
+    },
+  };
+
+  const SessionTabs = {
+    tabs: JSON.parse(localStorage.getItem('axis_tabs') || '[]'),
+    render() {
+      const el = $('sessionTabs'); if (!el) return;
+      if (state.currentSessionId && !this.tabs.includes(state.currentSessionId)) {
+        this.tabs.unshift(state.currentSessionId);
+        this.tabs = this.tabs.slice(0, 5);
+        localStorage.setItem('axis_tabs', JSON.stringify(this.tabs));
+      }
+      const visible = this.tabs.filter((id) => state.sessions.some((s) => s.id === id));
+      el.innerHTML = visible.length
+        ? visible.map((id) => {
+            const s = state.sessions.find((x) => x.id === id) || {};
+            return `<button class="session-tab ${id === state.currentSessionId ? 'active' : ''}" data-session="${escapeHtml(id)}" type="button">${escapeHtml(s.title || id)}</button>`;
+          }).join('')
+        : '<span class="tab-empty">会话标签将在切换会话后出现</span>';
+      el.onclick = (e) => { const b = e.target.closest('.session-tab'); if (b) switchSession(b.dataset.session); };
+    },
+  };
+
+  const DragDrop = {
+    depth: 0,
+    bind() {
+      const ov = $('dropOverlay');
+      const hasFiles = (e) => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
+      window.addEventListener('dragenter', (e) => { if (!hasFiles(e)) return; this.depth++; ov.hidden = false; });
+      window.addEventListener('dragleave', () => { this.depth = Math.max(0, this.depth - 1); if (!this.depth) ov.hidden = true; });
+      window.addEventListener('dragover', (e) => { if (hasFiles(e)) e.preventDefault(); });
+      window.addEventListener('drop', async (e) => {
+        e.preventDefault(); this.depth = 0; ov.hidden = true;
+        const files = Array.from((e.dataTransfer && e.dataTransfer.files) || []);
+        if (files.length) await uploadFiles(files);
+      });
+    },
+  };
+
   applyTheme(state.theme);
+  Settings.applyStored();
+  Platform.init('web');
+  CmdPalette.bind();
+  DragDrop.bind();
+  HostBridge.bind();
+  SessionTabs.render();
   Promise.all([loadMeta(), loadTools(), loadSessions(), loadWorkspaceFiles(), loadChanges()]).then(() => {
     if (state.currentSessionId) loadSessionMessages(state.currentSessionId);
   });
