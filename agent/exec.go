@@ -80,6 +80,15 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 		}
 	}
 
+	if ctx.Err() != nil {
+		emit("denied", "工具调用已中断")
+		return Message{
+			Role:       "tool",
+			ToolCallID: c.ID,
+			Message:    "工具调用已中断：运行被取消或收到新的插话指令",
+		}
+	}
+
 	// 1. 查表
 	t, err := a.registry.GetTool(name)
 	if err != nil {
@@ -133,7 +142,7 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 		}
 
 		if needConfirm {
-			if a.OnToolConfirm == nil {
+			if a.OnToolConfirmWithContext == nil && a.OnToolConfirm == nil {
 				if dec.Tier == RiskL2Critical {
 					a.Metrics.RecordTool(name, 0, fmt.Errorf("未配置审批钩子，拒绝 L2 极高危操作"))
 					a.RecordAudit(name, dec.Tier, "denied", "无审批钩子默认拒绝 L2 操作", args)
@@ -146,7 +155,24 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 				}
 			} else {
 				emit("confirm", dec.Tier+":"+dec.Reason)
-				approved, reason := a.OnToolConfirm(c)
+				a.setRunPhase(RunPhaseWaitingConfirm, 0, 0, []string{name})
+				var approved bool
+				var reason string
+				if a.OnToolConfirmWithContext != nil {
+					approved, reason = a.OnToolConfirmWithContext(ctx, c)
+				} else {
+					approved, reason = a.OnToolConfirm(c)
+				}
+				a.setRunPhase(RunPhaseTooling, 0, 0, []string{name})
+				if ctx.Err() != nil {
+					a.RecordAudit(name, dec.Tier, "denied", "等待审批期间运行已中断", args)
+					emit("denied", "等待审批期间运行已中断")
+					return Message{
+						Role:       "tool",
+						ToolCallID: c.ID,
+						Message:    "工具调用已中断：运行被取消或收到新的插话指令",
+					}
+				}
 				if !approved {
 					log.Warn("工具调用被拒绝", "plugin", name, "tier", dec.Tier, "reason", reason)
 					a.Metrics.RecordTool(name, 0, fmt.Errorf("工具调用被人工拒绝: %s", reason))
@@ -161,6 +187,15 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 			}
 		}
 		a.RecordAudit(name, dec.Tier, "allowed", dec.Reason, args)
+	}
+
+	if ctx.Err() != nil {
+		emit("denied", "工具调用已中断")
+		return Message{
+			Role:       "tool",
+			ToolCallID: c.ID,
+			Message:    "工具调用已中断：运行被取消或收到新的插话指令",
+		}
 	}
 
 	// 3. 带 ctx 执行，确保超时或取消能真正向下传播

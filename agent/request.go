@@ -147,8 +147,11 @@ func (e *apiError) Error() string {
 	return fmt.Sprintf("LLM API 错误 (HTTP %d): %s", e.StatusCode, e.Msg)
 }
 
-// isRetryable 判断错误是否值得重试：网络类错误或 429/5xx 服务端错误。
+// isRetryable 判断错误是否值得重试：网络类错误或 429/5xx 服务端错误；上下文取消/超时不重试。
 func isRetryable(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
 	var ae *apiError
 	if errors.As(err, &ae) {
 		return ae.StatusCode == 429 || ae.StatusCode >= 500
@@ -196,10 +199,10 @@ func (a *Agent) sendMessageStream(ctx context.Context, onChunk func(string)) (*M
 			return msg, nil
 		}
 		lastErr = err
-		// 已输出部分内容或不可重试的错误：立即失败，不再重试
+		// 已输出部分内容或不可重试的错误：立即失败，不再重试，并保留已输出的部分消息
 		if emitted || !isRetryable(err) {
 			reqErr = err
-			return nil, err
+			return msg, err
 		}
 	}
 	reqErr = fmt.Errorf("重试 %d 次后仍失败: %w", llmMaxAttempts-1, lastErr)
@@ -316,8 +319,16 @@ func (a *Agent) sendMessageOnce(ctx context.Context, onChunk func(string)) (*Mes
 			if errors.Is(err, io.EOF) {
 				break
 			}
-			// 读流出错：若已输出内容则标记 emitted，禁止重试
-			return nil, usage, emitted, fmt.Errorf("读取流式响应失败: %w", err)
+			// 读流出错或被中断：若已输出文本/思考内容则保留部分 assistant 消息（不含未完成的 tool_calls）
+			var partial *Message
+			if sb.Len() > 0 || reasoningSB.Len() > 0 {
+				partial = &Message{
+					Message:   sb.String(),
+					Reasoning: reasoningSB.String(),
+					Role:      "assistant",
+				}
+			}
+			return partial, usage, emitted, fmt.Errorf("读取流式响应失败: %w", err)
 		}
 	}
 

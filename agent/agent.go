@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/charmbracelet/log"
@@ -23,12 +24,6 @@ const (
 	// PermissionAuto 自动模式：高风险工具自动放行。
 	PermissionAuto = "auto"
 )
-
-// QueuedInput 表示运行中途插入的用户引导消息。
-type QueuedInput struct {
-	Message     string       `json:"message"`
-	Attachments []Attachment `json:"attachments,omitempty"`
-}
 
 type Agent struct {
 	SystemPrompt     string    `json:"systemPrompt"`
@@ -63,12 +58,21 @@ type Agent struct {
 	// 返回 approved=false 表示本次不执行，工具结果会写“被拒绝”，模型据此调整。
 	OnToolConfirm func(call ToolCall) (approved bool, reason string)
 
+	// OnToolConfirmWithContext 带上下文的审批回调，中断或插话取消时可立即解除阻塞。
+	OnToolConfirmWithContext func(ctx context.Context, call ToolCall) (approved bool, reason string)
+
 	// OnToolEvent 如果不为空，工具开始/结束时会回调，供 UI 展示执行过程。
 	// phase: "start" | "confirm" | "denied" | "done" | "error"
 	OnToolEvent func(call ToolCall, phase string, result string)
 
 	// OnInputInjected 在运行中途排队消息被注入上下文时回调，供 SSE 通知前端。
 	OnInputInjected func(in QueuedInput)
+
+	// OnQueueChange 当待注入/插话/续跑队列发生变化时回调。
+	OnQueueChange func(queue []QueuedInput)
+
+	// OnRunStateChange 当运行阶段或步数变化时回调。
+	OnRunStateChange func(status RunStatus)
 
 	// OnReasoningChunk 收到推理模型（reasoning_content）增量时实时回调。
 	OnReasoningChunk func(chunk string)
@@ -97,6 +101,11 @@ type Agent struct {
 	// 中途插队引导队列（使用独立锁，避免阻塞在 runMu 上）
 	queueMu      sync.Mutex
 	queuedInputs []QueuedInput
+	queueSeq     atomic.Int64
+
+	// 运行态与中断/插话控制句柄（使用独立锁，绝不阻塞在 runMu 上）
+	ctrlMu  sync.Mutex
+	runCtrl *runControl
 
 	// 可选模型列表
 	AvailableModels []string
@@ -389,6 +398,9 @@ func (a *Agent) prepareRunContext(ctx context.Context, input string) {
 }
 
 func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Attachment, onChunk func(string)) (string, error) {
+	runCtx, finishRun := a.beginRun(ctx)
+	defer finishRun()
+
 	userContent := input
 	if a.EnableFileMentions {
 		userContent = ExpandFileMentions(a.WorkDir, input)
@@ -400,24 +412,26 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 	})
 	_ = a.saveMessages()
 
-	injectQueued := func() int {
-		queued := a.DrainQueuedInputs()
-		for _, q := range queued {
-			qMsg := q.Message
-			if a.EnableFileMentions {
-				qMsg = ExpandFileMentions(a.WorkDir, qMsg)
-			}
-			a.Messages = append(a.Messages, Message{
-				Role:        "user",
-				Message:     qMsg,
-				Attachments: q.Attachments,
-			})
-			if a.OnInputInjected != nil {
-				a.OnInputInjected(q)
-			}
+	injectOne := func(q QueuedInput) {
+		qMsg := q.Message
+		if a.EnableFileMentions {
+			qMsg = ExpandFileMentions(a.WorkDir, qMsg)
 		}
-		if len(queued) > 0 {
-			_ = a.saveMessages()
+		a.Messages = append(a.Messages, Message{
+			Role:        "user",
+			Message:     qMsg,
+			Attachments: q.Attachments,
+		})
+		if a.OnInputInjected != nil {
+			a.OnInputInjected(q)
+		}
+		_ = a.saveMessages()
+	}
+
+	injectByModes := func(modes ...InputMode) int {
+		queued := a.drainQueuedByModes(modes...)
+		for _, q := range queued {
+			injectOne(q)
 		}
 		return len(queued)
 	}
@@ -430,31 +444,109 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 	hardCap := maxSteps * 2
 	lastFP := ""
 	repeatCount := 0
+	extendBudget := func(delta int) {
+		if delta <= 0 || maxSteps >= hardCap {
+			return
+		}
+		maxSteps += delta
+		if maxSteps > hardCap {
+			maxSteps = hardCap
+		}
+	}
 
 	for i := 0; i < maxSteps; i++ {
+		if runCtx.Err() != nil {
+			return "", a.wrapInterruptError(runCtx.Err())
+		}
 		if a.TokenBudget > 0 && a.tokensUsed >= a.TokenBudget {
 			return "", fmt.Errorf("会话 token 预算已用尽（预算 %d，已用 %d），请调大 TOKEN_BUDGET 或精简上下文", a.TokenBudget, a.tokensUsed)
 		}
-		reply, err := a.sendMessageStream(ctx, func(chunk string) {
+
+		// 若步前已有 steer 或 inject 消息，先注入上下文再发起推理
+		if a.consumeSteerPending() {
+			n := injectByModes(InputModeSteer, InputModeInject)
+			extendBudget(n)
+		} else if n := injectByModes(InputModeSteer, InputModeInject); n > 0 {
+			extendBudget(n)
+		}
+
+		a.setRunPhase(RunPhaseThinking, i+1, maxSteps, nil)
+		stepCtx, finishStep := a.beginStep(runCtx)
+		stepStreamed := false
+		reply, err := a.sendMessageStream(stepCtx, func(chunk string) {
+			stepStreamed = true
 			full.WriteString(chunk)
 			if onChunk != nil {
 				onChunk(chunk)
 			}
 		})
+		finishStep()
+
 		if err != nil {
+			// 1. 实时插话（Steer）触发的软打断：保留已有部分文本并立即转向处理新指示
+			if a.consumeSteerPending() && runCtx.Err() == nil {
+				if reply != nil && (strings.TrimSpace(reply.Message) != "" || strings.TrimSpace(reply.Reasoning) != "") {
+					partial := *reply
+					partial.ToolCalls = nil
+					if strings.TrimSpace(partial.Message) != "" {
+						partial.Message += "\n[已转向处理新指示]"
+					}
+					a.Messages = append(a.Messages, partial)
+					_ = a.saveMessages()
+				}
+				n := injectByModes(InputModeSteer, InputModeInject)
+				if n == 0 {
+					extendBudget(1)
+				} else {
+					extendBudget(n)
+				}
+				repeatCount = 0
+				lastFP = ""
+				if stepStreamed && onChunk != nil {
+					onChunk("\n\n")
+					full.WriteString("\n\n")
+				}
+				continue
+			}
+
+			// 2. 硬中断（Interrupt / 外部 ctx 取消）：安全落盘已输出的部分回复后返回 ErrInterrupted
+			if runCtx.Err() != nil {
+				if reply != nil && (strings.TrimSpace(reply.Message) != "" || strings.TrimSpace(reply.Reasoning) != "") {
+					partial := *reply
+					partial.ToolCalls = nil
+					if strings.TrimSpace(partial.Message) != "" {
+						partial.Message += "\n[已中断]"
+					}
+					a.Messages = append(a.Messages, partial)
+					_ = a.saveMessages()
+				}
+				return "", a.wrapInterruptError(runCtx.Err())
+			}
+
 			log.Error("大模型请求失败", "step", i+1, "err", err)
 			return "", err
 		}
 
 		a.Messages = append(a.Messages, *reply)
 		_ = a.saveMessages()
+
 		if len(reply.ToolCalls) == 0 {
 			repeatCount = 0
 			lastFP = ""
-			if n := injectQueued(); n > 0 && maxSteps < hardCap {
-				maxSteps += n
-				if maxSteps > hardCap {
-					maxSteps = hardCap
+			if n := injectByModes(InputModeSteer, InputModeInject); n > 0 && maxSteps < hardCap {
+				extendBudget(n)
+				if full.Len() > 0 && onChunk != nil {
+					onChunk("\n\n")
+					full.WriteString("\n\n")
+				}
+				continue
+			}
+			if next, ok := a.popNextFollowUp(); ok && maxSteps < hardCap {
+				injectOne(next)
+				extendBudget(1)
+				if full.Len() > 0 && onChunk != nil {
+					onChunk("\n\n")
+					full.WriteString("\n\n")
 				}
 				continue
 			}
@@ -463,8 +555,35 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 			}
 			return reply.Message, nil
 		}
+
+		// 工具执行前检查是否刚收到实时插话：若已触发 Steer，避免执行过时工具并剥离未配对的 ToolCalls
+		if a.consumeSteerPending() && runCtx.Err() == nil {
+			lastIdx := len(a.Messages) - 1
+			if lastIdx >= 0 && a.Messages[lastIdx].Role == "assistant" {
+				if strings.TrimSpace(a.Messages[lastIdx].Message) != "" {
+					a.Messages[lastIdx].ToolCalls = nil
+					a.Messages[lastIdx].Message += "\n[已转向处理新指示]"
+				} else {
+					a.Messages = a.Messages[:lastIdx]
+				}
+				_ = a.saveMessages()
+			}
+			n := injectByModes(InputModeSteer, InputModeInject)
+			extendBudget(n)
+			repeatCount = 0
+			lastFP = ""
+			continue
+		}
+
+		toolNames := make([]string, len(reply.ToolCalls))
+		for idx, tc := range reply.ToolCalls {
+			toolNames[idx] = tc.Function.Name
+		}
 		log.Warn("大模型决定调用工具", "step", i+1, "count", len(reply.ToolCalls))
-		toolResults := a.executeTools(ctx, reply.ToolCalls)
+		a.setRunPhase(RunPhaseTooling, i+1, maxSteps, toolNames)
+		toolCtx, finishToolStep := a.beginStep(runCtx)
+		toolResults := a.executeTools(toolCtx, reply.ToolCalls)
+		finishToolStep()
 		a.Messages = append(a.Messages, toolResults...)
 
 		// Doom Loop 检测：连续 3 轮完全相同的工具调用指纹时注入纠偏提示
@@ -485,11 +604,14 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 		}
 
 		_ = a.saveMessages()
-		if n := injectQueued(); n > 0 && maxSteps < hardCap {
-			maxSteps += n
-			if maxSteps > hardCap {
-				maxSteps = hardCap
-			}
+		if runCtx.Err() != nil {
+			return "", a.wrapInterruptError(runCtx.Err())
+		}
+		if a.consumeSteerPending() {
+			n := injectByModes(InputModeSteer, InputModeInject)
+			extendBudget(n)
+		} else if n := injectByModes(InputModeSteer, InputModeInject); n > 0 {
+			extendBudget(n)
 		}
 	}
 
@@ -676,46 +798,6 @@ func (a *Agent) GetRiskyTools() []string {
 	}
 	sort.Strings(out)
 	return out
-}
-
-// EnqueueInput 将中途引导消息加入待注入队列，返回当前队列长度（不阻塞在 runMu 上）。
-func (a *Agent) EnqueueInput(msg string, atts []Attachment) int {
-	msg = strings.TrimSpace(msg)
-	if msg == "" {
-		return a.QueuedCount()
-	}
-	a.queueMu.Lock()
-	a.queuedInputs = append(a.queuedInputs, QueuedInput{Message: msg, Attachments: atts})
-	n := len(a.queuedInputs)
-	a.queueMu.Unlock()
-	return n
-}
-
-// DrainQueuedInputs 取出并清空所有待注入消息。
-func (a *Agent) DrainQueuedInputs() []QueuedInput {
-	a.queueMu.Lock()
-	defer a.queueMu.Unlock()
-	if len(a.queuedInputs) == 0 {
-		return nil
-	}
-	out := make([]QueuedInput, len(a.queuedInputs))
-	copy(out, a.queuedInputs)
-	a.queuedInputs = nil
-	return out
-}
-
-// ClearQueuedInputs 清空待注入队列。
-func (a *Agent) ClearQueuedInputs() {
-	a.queueMu.Lock()
-	a.queuedInputs = nil
-	a.queueMu.Unlock()
-}
-
-// QueuedCount 返回当前排队等待注入的消息数。
-func (a *Agent) QueuedCount() int {
-	a.queueMu.Lock()
-	defer a.queueMu.Unlock()
-	return len(a.queuedInputs)
 }
 
 // RollbackToUserTurn 回退到第 turnIndex（0-based）条用户消息之前，并返回该用户消息原文以便重新编辑。
