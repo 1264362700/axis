@@ -1,12 +1,12 @@
 package plugins
 
 import (
+	"agent/platform"
 	"agent/tool"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"os/user"
 	"runtime"
 	"sort"
@@ -73,48 +73,12 @@ func (s *SysInspect) Execute(ctx context.Context, argument string) (string, erro
 	case "ports":
 		runCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		var cmd *exec.Cmd
-		if runtime.GOOS == "windows" {
-			cmd = exec.CommandContext(runCtx, "netstat", "-ano")
-		} else {
-			cmd = exec.CommandContext(runCtx, "ss", "-tulpn")
-		}
-		out, err := cmd.CombinedOutput()
-		if err != nil && len(out) == 0 {
-			return "", fmt.Errorf("查询端口失败: %w", err)
-		}
-		lines := filterLines(string(out), func(line string) bool {
-			low := strings.ToLower(line)
-			if runtime.GOOS == "windows" && !strings.Contains(low, "listening") && !strings.Contains(low, "proto") {
-				return false
-			}
-			return filter == "" || strings.Contains(low, filter)
-		}, 120)
-		if len(lines) == 0 {
-			return "未找到匹配的监听端口", nil
-		}
-		return strings.Join(lines, "\n"), nil
+		return platform.ListPorts(runCtx, filter, 120)
 
 	case "processes":
 		runCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		var cmd *exec.Cmd
-		if runtime.GOOS == "windows" {
-			cmd = exec.CommandContext(runCtx, "tasklist")
-		} else {
-			cmd = exec.CommandContext(runCtx, "ps", "aux")
-		}
-		out, err := cmd.CombinedOutput()
-		if err != nil && len(out) == 0 {
-			return "", fmt.Errorf("查询进程失败: %w", err)
-		}
-		lines := filterLines(string(out), func(line string) bool {
-			return filter == "" || strings.Contains(strings.ToLower(line), filter)
-		}, 120)
-		if len(lines) == 0 {
-			return "未找到匹配的进程", nil
-		}
-		return strings.Join(lines, "\n"), nil
+		return platform.ListProcesses(runCtx, filter, 120)
 
 	default:
 		return "", fmt.Errorf("不支持的 action: %s", args.Action)
@@ -151,24 +115,6 @@ func formatMaskedEnv(environ []string, filter string) string {
 		return "无匹配环境变量"
 	}
 	return strings.Join(out, "\n")
-}
-
-func filterLines(raw string, keep func(string) bool, maxLines int) []string {
-	var res []string
-	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
-		trimmed := strings.TrimRight(line, " \t")
-		if trimmed == "" {
-			continue
-		}
-		if keep(trimmed) {
-			res = append(res, trimmed)
-			if len(res) >= maxLines {
-				res = append(res, "... [输出已截断]")
-				break
-			}
-		}
-	}
-	return res
 }
 
 // Clipboard 读写本机系统剪贴板（Host Profile 专用）。
@@ -210,34 +156,11 @@ func (c *Clipboard) Execute(ctx context.Context, argument string) (string, error
 
 	switch args.Action {
 	case "read":
-		var cmd *exec.Cmd
-		switch runtime.GOOS {
-		case "windows":
-			cmd = exec.CommandContext(runCtx, "powershell", "-NoProfile", "-Command", "Get-Clipboard")
-		case "darwin":
-			cmd = exec.CommandContext(runCtx, "pbpaste")
-		default:
-			cmd = exec.CommandContext(runCtx, "xclip", "-selection", "clipboard", "-o")
-		}
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			return "", fmt.Errorf("读取剪贴板失败: %w (%s)", err, strings.TrimSpace(string(out)))
-		}
-		return strings.TrimRight(string(out), "\r\n"), nil
+		return platform.ReadClipboard(runCtx)
 
 	case "write":
-		var cmd *exec.Cmd
-		switch runtime.GOOS {
-		case "windows":
-			cmd = exec.CommandContext(runCtx, "powershell", "-NoProfile", "-Command", "$input | Set-Clipboard")
-		case "darwin":
-			cmd = exec.CommandContext(runCtx, "pbcopy")
-		default:
-			cmd = exec.CommandContext(runCtx, "xclip", "-selection", "clipboard")
-		}
-		cmd.Stdin = strings.NewReader(args.Text)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return "", fmt.Errorf("写入剪贴板失败: %w (%s)", err, strings.TrimSpace(string(out)))
+		if err := platform.WriteClipboard(runCtx, args.Text); err != nil {
+			return "", err
 		}
 		return fmt.Sprintf("已写入剪贴板（%d 字节）", len(args.Text)), nil
 
@@ -280,22 +203,13 @@ func (o *OpenTarget) Execute(ctx context.Context, argument string) (string, erro
 		return "", fmt.Errorf("target 不能为空")
 	}
 	if !strings.HasPrefix(strings.ToLower(target), "http://") && !strings.HasPrefix(strings.ToLower(target), "https://") {
-		target = expandHome(target)
+		target = platform.ExpandHome(target)
 	}
 
 	runCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "windows":
-		cmd = exec.CommandContext(runCtx, "rundll32", "url.dll,FileProtocolHandler", target)
-	case "darwin":
-		cmd = exec.CommandContext(runCtx, "open", target)
-	default:
-		cmd = exec.CommandContext(runCtx, "xdg-open", target)
-	}
-	if err := cmd.Start(); err != nil {
-		return "", fmt.Errorf("打开目标失败: %w", err)
+	if err := platform.OpenTarget(runCtx, target); err != nil {
+		return "", err
 	}
 	return fmt.Sprintf("已调用系统默认程序打开: %s", target), nil
 }

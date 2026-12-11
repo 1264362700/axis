@@ -1,6 +1,7 @@
 package plugins
 
 import (
+	"agent/platform"
 	"agent/tool"
 	"context"
 	"encoding/json"
@@ -71,48 +72,9 @@ func (fs *FileSandbox) baseDir() (string, error) {
 	return "", fmt.Errorf("没有可用的工作目录")
 }
 
-// resolvePathWithAncestors 对路径（或尚不存在时的最近祖先目录）执行 EvalSymlinks，防止符号链接逃逸。
-func resolvePathWithAncestors(absPath string) string {
-	if resolved, err := filepath.EvalSymlinks(absPath); err == nil {
-		return resolved
-	}
-	// 如果目标文件/目录尚未创建，向上找到最近存在的祖先目录并解析符号链接
-	cur := absPath
-	var tail []string
-	for {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return absPath
-		}
-		tail = append(tail, filepath.Base(cur))
-		if resolved, err := filepath.EvalSymlinks(parent); err == nil {
-			parts := make([]string, 0, len(tail)+1)
-			parts = append(parts, resolved)
-			for i := len(tail) - 1; i >= 0; i-- {
-				parts = append(parts, tail[i])
-			}
-			return filepath.Join(parts...)
-		}
-		cur = parent
-	}
-}
-
-// expandHome 展开开头的 ~ 为当前用户主目录。
-func expandHome(p string) string {
-	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			if p == "~" {
-				return home
-			}
-			return filepath.Join(home, p[2:])
-		}
-	}
-	return p
-}
-
 // validatePath 校验路径安全性，防止目录穿越与符号链接逃逸；Unrestricted 模式下允许全机路径。
 func (fs *FileSandbox) validatePath(p string) (string, error) {
-	p = expandHome(p)
+	p = platform.ExpandHome(p)
 
 	var targetAbs string
 	var err error
@@ -140,13 +102,10 @@ func (fs *FileSandbox) validatePath(p string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	resolvedTarget := resolvePathWithAncestors(targetAbs)
 
 	// 安全检查：目标及其解析后的真实路径必须在任一允许根目录内
 	for _, root := range roots {
-		resolvedRoot := resolvePathWithAncestors(root)
-		rel, err := filepath.Rel(resolvedRoot, resolvedTarget)
-		if err == nil && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel) {
+		if platform.IsSubPath(root, targetAbs) {
 			return targetAbs, nil
 		}
 	}

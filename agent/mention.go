@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"agent/platform"
 	"bytes"
 	"fmt"
 	"os"
@@ -30,9 +31,7 @@ func ExpandFileMentions(workDir, input string) string {
 	if err != nil {
 		return input
 	}
-	if resolved, err := filepath.EvalSymlinks(absRoot); err == nil {
-		absRoot = resolved
-	}
+	absRoot = platform.ResolvePathWithAncestors(absRoot)
 
 	matches := fileMentionRe.FindAllStringSubmatch(input, -1)
 	if len(matches) == 0 {
@@ -61,8 +60,11 @@ func ExpandFileMentions(workDir, input string) string {
 		if err != nil {
 			continue
 		}
+		if !platform.IsSubPath(absRoot, resolvedTarget) {
+			continue
+		}
 		rel, err := filepath.Rel(absRoot, resolvedTarget)
-		if err != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+		if err != nil {
 			continue
 		}
 		info, err := os.Stat(resolvedTarget)
@@ -81,7 +83,7 @@ func ExpandFileMentions(workDir, input string) string {
 			continue // 跳过二进制文件
 		}
 
-		text := strings.ReplaceAll(string(data), "\r\n", "\n")
+		text := platform.NormalizeNewlines(string(data))
 		truncated := false
 		if len(text) > maxMentionBytes {
 			cut := maxMentionBytes

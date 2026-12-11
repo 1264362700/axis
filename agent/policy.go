@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"agent/platform"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -193,23 +194,11 @@ func strArg(m map[string]interface{}, key string) string {
 	return s
 }
 
-func expandUserHome(p string) string {
-	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			if p == "~" {
-				return home
-			}
-			return filepath.Join(home, p[2:])
-		}
-	}
-	return p
-}
-
 func isInsideWorkDir(workDir, p string) bool {
 	if strings.TrimSpace(p) == "" {
 		return true
 	}
-	p = expandUserHome(p)
+	p = platform.ExpandHome(p)
 	if workDir == "" {
 		var err error
 		workDir, err = os.Getwd()
@@ -230,15 +219,14 @@ func isInsideWorkDir(workDir, p string) bool {
 	if err != nil {
 		return false
 	}
-	rel, err := filepath.Rel(absRoot, targetAbs)
-	return err == nil && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel)
+	return platform.IsSubPath(absRoot, targetAbs)
 }
 
 func isForbiddenCredentialPath(p string) bool {
 	if strings.TrimSpace(p) == "" {
 		return false
 	}
-	norm := strings.ToLower(filepath.ToSlash(expandUserHome(p)))
+	norm := strings.ToLower(filepath.ToSlash(platform.ExpandHome(p)))
 	forbiddenMarkers := []string{
 		"/.ssh/id_",
 		"/.ssh/pem",

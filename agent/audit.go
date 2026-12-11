@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"agent/platform"
 	"bufio"
 	"encoding/json"
 	"os"
@@ -27,11 +28,7 @@ func (a *Agent) auditPath() string {
 	if a.AuditLogPath != "" {
 		return a.AuditLogPath
 	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return filepath.Join(os.TempDir(), "goagent_audit.jsonl")
-	}
-	return filepath.Join(home, ".goagent", "audit.jsonl")
+	return filepath.Join(platform.ConfigDir(), "audit.jsonl")
 }
 
 // RecordAudit 将一条安全决策写入 JSONL 审计日志（失败不阻断主流程）。
