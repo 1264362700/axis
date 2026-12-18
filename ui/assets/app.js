@@ -114,7 +114,7 @@
         const safeLang = escapeHtml(lang || 'text');
         const highlighted = highlightCode(code.replace(/\n$/, ''), lang);
         codeBlocks.push(
-          `<pre><div class="code-head"><span>${safeLang}</span><button class="code-copy" type="button">复制</button></div><code>${highlighted}</code></pre>`
+          `<pre><div class="code-head"><span>${safeLang}</span><button class="code-copy" type="button" title="复制代码"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button></div><code>${highlighted}</code></pre>`
         );
       }
       return `\u0000CODEBLOCK_${idx}\u0000`;
@@ -249,8 +249,8 @@
     const actions = document.createElement('div');
     actions.className = 'msg-actions';
     actions.innerHTML = `
-      <button class="msg-act-btn act-rewind" type="button">回退并编辑</button>
-      <button class="msg-act-btn act-copy-user" type="button">复制</button>
+      <button class="msg-act-btn act-rewind" type="button" title="回退并编辑"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg></button>
+      <button class="msg-act-btn act-copy-user" type="button" title="复制"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
     `;
     actions.querySelector('.act-copy-user').addEventListener('click', async () => {
       try { await navigator.clipboard.writeText(text); toast('已复制', 'success'); } catch {}
@@ -335,8 +335,8 @@
     actions.className = 'msg-actions';
     actions.hidden = true;
     actions.innerHTML = `
-      <button class="msg-act-btn act-copy" type="button">复制</button>
-      ${promptForRetry ? '<button class="msg-act-btn act-retry" type="button">重新生成</button>' : ''}
+      <button class="msg-act-btn act-copy" type="button" title="复制"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+      ${promptForRetry ? '<button class="msg-act-btn act-retry" type="button" title="重新生成"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2v6h-6"/><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M3 22v-6h6"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/></svg></button>' : ''}
     `;
     row.appendChild(actions);
 
@@ -502,9 +502,9 @@
     if (!code) return;
     try {
       await navigator.clipboard.writeText(code.textContent || '');
-      const old = btn.textContent;
-      btn.textContent = '已复制';
-      setTimeout(() => { btn.textContent = old; }, 1400);
+      btn.classList.add('copied');
+      btn.title = '已复制';
+      setTimeout(() => { btn.classList.remove('copied'); btn.title = '复制代码'; }, 1400);
     } catch {}
   });
 
