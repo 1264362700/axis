@@ -103,7 +103,7 @@ Core 通过以下回调将事件与交互权交给上层或桥接层：
 - **组件初始化**：统一装配 `EnableMemory`、`EnableRAG`、`EnableMCP`（读取 `MCP_COMMAND` / `MCP_ARGS`）、`EnableMultiAgent`、`EnableSkills`、`EnableExperiences` 与 `EnableModelFailover(60s)`。
 - **工具热配置（`tools_config.json`）**：按 `TOOLS_CONFIG` 环境变量 → `<workDir>/tools_config.json` → `~/.goagent/tools_config.json` 顺序加载，支持 `disabled`（跳过注册）与 `risky`（覆盖默认高风险名单）。
 
-### 4.2 协议桥：`server/`（`server.go`, `fs.go`）
+### 4.2 协议桥：`server/`（`server.go`, `fs.go`, `bridge.go`）
 
 `server.New(ag, mode)` 为 Web 与 Desktop 提供完全一致的 HTTP REST + SSE 协议：
 
@@ -116,6 +116,7 @@ Core 通过以下回调将事件与交互权交给上层或桥接层：
   - **文件系统视图**：`GET /api/fs/tree`、`GET /api/fs/files`、`GET /api/fs/read`、`GET /api/fs/diff`
   - **RAG 与经验库**：`GET /api/rag/status`、`POST /api/rag/dir`、`GET/POST /api/experiences`、`DELETE /api/experiences/{id}`
   - **时间旅行与预演沙箱**：`GET/POST /api/checkpoints`、`POST /api/checkpoints/restore|fork`、`GET/POST /api/dryrun`、`POST /api/dryrun/commit|discard`
+  - **宿主能力桥（三端统一）**：`GET /api/native/ping`、`POST /api/native/call`。由 `server.WithHost(h)` 包装 `s.Handler()` 提供，**不在 `server.go` 的路由表里**，不侵入基础协议。Desktop 注入 `cmd/desktop/native_bridge.go` 的 `desktopHost`（Wails 窗控 + 原生目录选择），Web 注入 `server.NoopHost{}`。ping 恒 200 返回 `{"native": bool}`——Web 端也有该端点但为 `false`，前端不再靠 404 猜能力；call 的业务失败返回 `200 + {"ok":false,"error"}`。
 - **SSE 事件桥接机制**：
   - `handleChatStream` 在请求期间临时挂载 Agent 回调，并在结束时通过 `defer` 还原与清理排队输入。
   - 推送标准事件：`chunk`、`reasoning`、`tool`、`fs_changed`、`confirm`、`steps`、`injected`、`failover`、`metrics`、`context`、`error`、`done`。
@@ -135,6 +136,8 @@ Core 通过以下回调将事件与交互权交给上层或桥接层：
 | **CLI** | `main.go` | `CLIOptions()` | **直连 Core**（无 HTTP） | `readline` 交互 / `-p` 单次模式、`-mode` / `-model` 参数、`glamour` Markdown 渲染、彩色 Diff、终端 L1/L2 审批、完整斜杠命令 |
 | **Web** | `cmd/web/main.go` | `WebOptions()` | `server.Handler()` | 监听 `:PORT`（默认 `8080`），沙箱隔离工作区，适合浏览器远程或团队受控访问 |
 | **Desktop** | `cmd/desktop/main.go` | `DesktopOptions()` | Wails v3 + 本地 `server` | 启动时在 `127.0.0.1:0` 拉起本地 HTTP + SSE 服务，Wails WebView 加载该 URL，兼得本机宿主工具权限与 AXIS 同源 UI |
+
+**三端桥接挂载**：`server.WithHost(h)` 是宿主能力的统一入口——Web 挂 `server.NoopHost{}`（`native=false`，call 返回明确错误而非 404），Desktop 挂 `desktopHost`（Wails 原生能力，窗口创建后以带锁延迟注入宿主引用），CLI 无前端不注入。三端共用同一套 `/api/native/*` 端点语义，前端 `HostBridge` 只按 `native` 字段经 `Platform.cap` 点亮 `data-cap` 槽位，业务代码里没有散落的 `if (desktop)`。
 
 **CLI 常用斜杠命令**：`/cd`、`/mode`、`/model`、`/undo`、`/rewind`、`/diff`、`/steps`、`/audit`、`/new`、`/clear`、`/list`、`/load`、`/delete`、`/tools`、`/stats`、`/rag`、`/health`、`/lessons`、`/checkpoint`、`/checkpoints`、`/restore`、`/fork`、`/cache`、`/dryrun`、`/staged`、`/commit`、`/discard`、`/help`。
 
