@@ -38,8 +38,9 @@
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="2.5"/><path d="M15 3v18"/></svg>
           <span>工作台</span>
         </button>
-        <button class="t-icon-btn" id="btnTheme" title="切换深/浅主题">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+        <button class="t-btn theme-toggle" id="btnTheme" title="切换到浅色主题">
+          <span id="themeIcon"></span>
+          <span id="themeLabel">浅色</span>
         </button>
       </div>
     </header>
@@ -49,6 +50,9 @@
       <!-- 1. 左侧 Activity Bar + 侧栏 -->
       <div class="left-dock" id="leftDock">
         <nav class="activity-bar" aria-label="视图切换">
+          <button class="act-brand" id="btnDockToggle" type="button" title="收起 / 展开侧边栏 (Ctrl+B)" aria-label="收起或展开侧边栏">
+            <svg width="24" height="24" viewBox="0 0 64 64" aria-hidden="true"><path d="M32 8 A24 24 0 0 1 56 32 M32 56 A24 24 0 0 1 8 32 M32 8 A24 24 0 0 0 8 32 M32 56 A24 24 0 0 0 56 32" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/><circle cx="32" cy="32" r="8" fill="currentColor"/></svg>
+          </button>
           <button class="act-btn active" data-view="sessions" title="会话历史">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
           </button>
@@ -74,7 +78,7 @@
           <!-- View 1: Sessions -->
           <div class="left-view active" id="view-sessions">
             <div class="panel-head">
-              <span>会话列表</span>
+              <span class="panel-head-title"><svg class="head-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>会话列表</span>
               <button class="panel-icon-btn" id="btnNewSession" title="新建对话 (Ctrl+K)">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
               </button>
@@ -85,7 +89,7 @@
           <!-- View 2: Explorer -->
           <div class="left-view" id="view-explorer">
             <div class="panel-head">
-              <span>资源管理器</span>
+              <span class="panel-head-title"><svg class="head-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>资源管理器</span>
               <button class="panel-icon-btn" id="btnRefreshTree" title="刷新文件树">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
               </button>
@@ -96,7 +100,7 @@
           <!-- View 3: Changes -->
           <div class="left-view" id="view-changes">
             <div class="panel-head">
-              <span>源码变更</span>
+              <span class="panel-head-title"><svg class="head-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/></svg>源码变更</span>
               <button class="panel-icon-btn" id="btnRefreshDiff" title="刷新 Git 状态">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
               </button>
@@ -336,18 +340,18 @@
     <!-- 底部状态栏 -->
     <footer class="statusbar">
       <div class="status-left">
-        <span class="sb-item" id="sbWorkdir">workspace</span>
-        <span class="sb-sep">|</span>
-        <span class="sb-item" id="sbPerm">权限: Ask</span>
-        <span class="sb-sep">|</span>
-        <span class="sb-item" id="sbHost">沙箱</span>
+        <span class="sb-item sb-folder" id="sbWorkdir">workspace</span>
+        <span class="sb-sep">·</span>
+        <span class="sb-item sb-shield" id="sbPerm">权限: Ask</span>
+        <span class="sb-sep">·</span>
+        <span class="sb-item sb-cpu" id="sbHost">沙箱</span>
       </div>
       <div class="status-right">
-        <span class="sb-item" id="sbRag">RAG: 关闭</span>
-        <span class="sb-sep">|</span>
-        <span class="sb-item" id="sbTools">工具: 0</span>
-        <span class="sb-sep">|</span>
-        <span class="sb-item" id="sbTokens">Tokens: 0</span>
+        <span class="sb-item sb-book" id="sbRag">RAG: 关闭</span>
+        <span class="sb-sep">·</span>
+        <span class="sb-item sb-wrench" id="sbTools">工具: 0</span>
+        <span class="sb-sep">·</span>
+        <span class="sb-item sb-coin" id="sbTokens">Tokens: 0</span>
       </div>
     </footer>
   </div>

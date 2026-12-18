@@ -35,10 +35,19 @@
     { name: '/clear', desc: '清空当前上下文并新建会话', action: () => triggerNewSessionModal() },
   ];
 
+  const SUN_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
+  const MOON_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
+
   function applyTheme(theme) {
     state.theme = theme;
     document.documentElement.setAttribute('data-theme', theme);
     localStorage.setItem('goagent_theme', theme);
+    // 按钮显示"点击后将切换到的主题"：深色时给太阳+浅色，浅色时给月亮+深色
+    const toLight = theme === 'dark';
+    const icon = $('themeIcon'), label = $('themeLabel'), btn = $('btnTheme');
+    if (icon) icon.innerHTML = toLight ? SUN_SVG : MOON_SVG;
+    if (label) label.textContent = toLight ? '浅色' : '深色';
+    if (btn) btn.title = toLight ? '切换到浅色主题' : '切换到深色主题';
   }
 
   function toast(msg, kind = 'info') {
@@ -105,7 +114,7 @@
         const safeLang = escapeHtml(lang || 'text');
         const highlighted = highlightCode(code.replace(/\n$/, ''), lang);
         codeBlocks.push(
-          `<pre><div class="code-head"><span>${safeLang}</span><button class="code-copy" type="button">复制</button></div><code>${highlighted}</code></pre>`
+          `<pre><div class="code-head"><span>${safeLang}</span><button class="code-copy" type="button" title="复制代码"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button></div><code>${highlighted}</code></pre>`
         );
       }
       return `\u0000CODEBLOCK_${idx}\u0000`;
@@ -240,8 +249,8 @@
     const actions = document.createElement('div');
     actions.className = 'msg-actions';
     actions.innerHTML = `
-      <button class="msg-act-btn act-rewind" type="button">回退并编辑</button>
-      <button class="msg-act-btn act-copy-user" type="button">复制</button>
+      <button class="msg-act-btn act-rewind" type="button" title="回退并编辑"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg></button>
+      <button class="msg-act-btn act-copy-user" type="button" title="复制"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
     `;
     actions.querySelector('.act-copy-user').addEventListener('click', async () => {
       try { await navigator.clipboard.writeText(text); toast('已复制', 'success'); } catch {}
@@ -326,8 +335,8 @@
     actions.className = 'msg-actions';
     actions.hidden = true;
     actions.innerHTML = `
-      <button class="msg-act-btn act-copy" type="button">复制</button>
-      ${promptForRetry ? '<button class="msg-act-btn act-retry" type="button">重新生成</button>' : ''}
+      <button class="msg-act-btn act-copy" type="button" title="复制"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+      ${promptForRetry ? '<button class="msg-act-btn act-retry" type="button" title="重新生成"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2v6h-6"/><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M3 22v-6h6"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/></svg></button>' : ''}
     `;
     row.appendChild(actions);
 
@@ -493,9 +502,9 @@
     if (!code) return;
     try {
       await navigator.clipboard.writeText(code.textContent || '');
-      const old = btn.textContent;
-      btn.textContent = '已复制';
-      setTimeout(() => { btn.textContent = old; }, 1400);
+      btn.classList.add('copied');
+      btn.title = '已复制';
+      setTimeout(() => { btn.classList.remove('copied'); btn.title = '复制代码'; }, 1400);
     } catch {}
   });
 
@@ -525,7 +534,9 @@
     });
   });
 
-  $('btnToggleLeft').addEventListener('click', () => $('leftDock').classList.toggle('collapsed'));
+  const toggleLeftDock = () => $('leftDock').classList.toggle('collapsed');
+  $('btnToggleLeft').addEventListener('click', toggleLeftDock);
+  $('btnDockToggle').addEventListener('click', toggleLeftDock);
   $('btnToggleRight').addEventListener('click', () => $('rightWorkbench').classList.toggle('collapsed'));
   $('btnCloseRight').addEventListener('click', () => $('rightWorkbench').classList.add('collapsed'));
   $('btnActTools').addEventListener('click', () => openWorkbenchTab('tools'));
@@ -911,6 +922,7 @@
       const item = document.createElement('div');
       item.className = 'session-item' + (s.id === state.currentSessionId ? ' active' : '');
       item.innerHTML = `
+        <svg class="session-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
         <div class="session-info"><div class="session-title">${escapeHtml(s.title)}</div><div class="session-sub">${escapeHtml(s.updated_at || '')}</div></div>
         <button class="session-del" type="button" title="删除会话">✕</button>`;
       item.addEventListener('click', (e) => { if (!e.target.closest('.session-del')) switchSession(s.id); });
