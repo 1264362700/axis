@@ -197,10 +197,27 @@
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
                 </button>
 
-                <div class="perm-switch" id="permSwitch" title="切换执行权限模式">
-                  <button class="perm-opt" data-perm="readonly" type="button">只读</button>
-                  <button class="perm-opt active" data-perm="ask" type="button">询问</button>
-                  <button class="perm-opt" data-perm="auto" type="button">自动</button>
+                <div class="perm-picker" id="permSwitch">
+                  <button class="perm-trigger" id="btnPermPicker" type="button" title="切换执行权限模式">
+                    <span class="perm-trigger-icon" id="permTriggerIcon"></span>
+                    <span id="permTriggerLabel">审批模式</span>
+                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="18 15 12 9 6 15"/></svg>
+                  </button>
+                  <div class="perm-menu" id="permMenu" hidden>
+                    <div class="popover-title">执行权限</div>
+                    <button class="perm-item" data-perm="readonly" type="button">
+                      <span class="perm-item-icon"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></span>
+                      <span class="perm-item-text"><span class="perm-item-title">只读模式</span><span class="perm-item-desc">仅阅读与规划，不写文件、不执行命令</span></span>
+                    </button>
+                    <button class="perm-item active" data-perm="ask" type="button">
+                      <span class="perm-item-icon"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg></span>
+                      <span class="perm-item-text"><span class="perm-item-title">审批模式</span><span class="perm-item-desc">高风险操作执行前先弹窗确认</span></span>
+                    </button>
+                    <button class="perm-item" data-perm="auto" type="button">
+                      <span class="perm-item-icon"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></span>
+                      <span class="perm-item-text"><span class="perm-item-title">自动模式</span><span class="perm-item-desc">工具调用直接放行，无需确认</span></span>
+                    </button>
+                  </div>
                 </div>
 
                 <div class="model-picker-wrap">
