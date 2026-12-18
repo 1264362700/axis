@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -288,5 +290,112 @@ func TestChatStreamEmitsRetrySSEEvent(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Fatalf("expected %s in SSE retry payload, got: %s", want, body)
 		}
+	}
+}
+
+func TestSessionRenameArchiveAndAutoTitle(t *testing.T) {
+	ag := agent2.NewAgent()
+	_ = ag.EnableMemorySupport(t.TempDir())
+	// 默认会话写入一条用户消息（前两行），验证自动标题
+	curID := ag.CurrentSessionID()
+	_ = ag.MemoryStore.ReplaceMessages(curID, []agent2.Message{
+		{Role: "user", Message: "修复会话列表的归档与重命名\n补充说明"},
+		{Role: "assistant", Message: "ok"},
+	})
+	// 再创建一条空占位会话，验证列表过滤
+	_ = ag.MemoryStore.Create("默认会话")
+
+	srv := New(ag, "web")
+	srv.sessMetaFile = t.TempDir() + "/sessions_meta.json"
+	h := srv.Handler()
+
+	listSessions := func() (sessions []map[string]interface{}, current string) {
+		req := httptest.NewRequest(http.MethodGet, "/api/sessions", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/sessions: %d", rec.Code)
+		}
+		var body struct {
+			Sessions []map[string]interface{} `json:"sessions"`
+			Current  string                   `json:"current"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("bad json: %v", err)
+		}
+		return body.Sessions, body.Current
+	}
+
+	// 1. 自动标题 + 过滤空占位会话
+	sessions, current := listSessions()
+	if len(sessions) != 1 {
+		t.Fatalf("expected 1 visible session, got %d: %v", len(sessions), sessions)
+	}
+	if got := sessions[0]["title"]; got != "修复会话列表的归档与重命名" {
+		t.Fatalf("auto title = %v", got)
+	}
+	if current != curID {
+		t.Fatalf("current = %s, want %s", current, curID)
+	}
+
+	// 2. 重命名并校验持久化（含写回会话文件）
+	req := httptest.NewRequest(http.MethodPost, "/api/sessions/rename", bytes.NewBufferString(`{"id":"`+curID+`","title":"  新标题  "}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("rename failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if se, ok := ag.MemoryStore.Get(curID); !ok || se.Title != "新标题" {
+		t.Fatalf("rename not applied: %+v", se)
+	}
+	raw, err := os.ReadFile(filepath.Join(ag.MemoryStore.Dir, curID+".json"))
+	if err != nil || !strings.Contains(string(raw), `"新标题"`) {
+		t.Fatalf("rename not persisted: err=%v body=%s", err, raw)
+	}
+
+	// 3. 归档当前会话：自动切换/新建当前会话，列表标记 archived
+	req = httptest.NewRequest(http.MethodPost, "/api/sessions/archive", bytes.NewBufferString(`{"id":"`+curID+`","archived":true}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("archive failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if ag.CurrentSessionID() == curID || ag.CurrentSessionID() == "" {
+		t.Fatalf("archive current should switch to another session, current=%s", ag.CurrentSessionID())
+	}
+	sessions, _ = listSessions()
+	found := false
+	for _, s := range sessions {
+		if s["id"] == curID {
+			found = true
+			if s["archived"] != true {
+				t.Fatalf("archived flag missing: %v", s)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("archived session should still be listed, got %v", sessions)
+	}
+
+	// 4. 取消归档
+	req = httptest.NewRequest(http.MethodPost, "/api/sessions/archive", bytes.NewBufferString(`{"id":"`+curID+`","archived":false}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unarchive failed: %d %s", rec.Code, rec.Body.String())
+	}
+	sessions, _ = listSessions()
+	for _, s := range sessions {
+		if s["id"] == curID && s["archived"] == true {
+			t.Fatalf("unarchive not applied: %v", s)
+		}
+	}
+
+	// 5. 重命名空标题应拒绝
+	req = httptest.NewRequest(http.MethodPost, "/api/sessions/rename", bytes.NewBufferString(`{"id":"`+curID+`","title":"   "}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("empty rename should be 400, got %d", rec.Code)
 	}
 }

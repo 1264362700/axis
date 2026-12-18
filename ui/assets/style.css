@@ -847,3 +847,18 @@ html[data-platform="desktop"] .win-btn.win-close:hover { background: var(--dange
 .model-add input { width: 100%; box-sizing: border-box; background: var(--bg-app); border: 1px solid var(--border); border-radius: var(--radius-sm); color: var(--text-primary); padding: 8px 10px; font-size: 12px; outline: none; }
 .model-add input:focus { border-color: var(--accent-line); }
 .model-add-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+
+/* 会话列表：更多操作、内联重命名、归档分组 */
+.session-more { opacity: 0.35; background: none; border: none; color: var(--text-muted); cursor: pointer; padding: 3px; border-radius: 6px; display: inline-flex; align-items: center; justify-content: center; transition: opacity var(--dur-fast), background var(--dur-fast), color var(--dur-fast); }
+.session-item:hover .session-more, .session-item.active .session-more { opacity: 0.85; }
+.session-more:hover { opacity: 1; background: var(--bg-hover); color: var(--text-primary); }
+.session-rename-input { width: 100%; box-sizing: border-box; font: inherit; font-size: 12.5px; font-weight: 550; color: var(--text-primary); background: var(--bg-elevated); border: 1px solid var(--accent-line); border-radius: 5px; padding: 2px 6px; outline: none; }
+.session-item.archived { opacity: 0.66; }
+.session-item.archived .session-title { font-weight: 500; }
+.session-archived-head { display: flex; align-items: center; gap: 6px; padding: 10px 10px 4px; margin-top: 4px; font-size: 11px; font-weight: 550; color: var(--text-muted); cursor: pointer; user-select: none; border-top: 1px solid var(--border); }
+.session-archived-head:hover { color: var(--text-secondary); }
+.session-archived-head .caret { transition: transform var(--dur-fast); flex-shrink: 0; }
+.session-archived-head.open .caret { transform: rotate(90deg); }
+.session-archived-count { margin-left: auto; font-size: 10px; font-family: var(--font-mono); background: var(--bg-elevated); border: 1px solid var(--border); border-radius: 999px; padding: 0 6px; line-height: 1.6; }
+.session-empty-tip { padding: 20px 10px; text-align: center; color: var(--text-muted); font-size: 11.5px; line-height: 1.7; }
+.session-menu { min-width: 170px; }

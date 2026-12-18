@@ -8,6 +8,8 @@
     busy: false,
     abortCtrl: null,
     pendingDeleteId: null,
+    pendingRenameId: null,
+    archivedOpen: false,
     pendingConfirmId: null,
     theme: localStorage.getItem('goagent_theme') || 'dark',
     autoScroll: true,
@@ -1228,27 +1230,147 @@
       renderSessions();
     } catch {}
   }
+
+  // 通用浮层菜单定位：贴齐触发按钮右缘，视口内越界自动翻转
+  function placeFloatingMenu(menu, anchor, minWidth) {
+    const w = Math.max(minWidth || 190, menu.offsetWidth || 0);
+    const r = anchor.getBoundingClientRect();
+    const left = Math.min(window.innerWidth - w - 8, Math.max(8, r.right - w));
+    let top = r.bottom + 4;
+    if (top + menu.offsetHeight > window.innerHeight - 8) top = Math.max(8, r.top - menu.offsetHeight - 4);
+    menu.style.left = left + 'px';
+    menu.style.top = top + 'px';
+  }
+
+  function closeSessionMenu() {
+    const m = $('sessionMenu');
+    if (m) { m.classList.remove('open'); m.style.display = 'none'; }
+  }
+
+  function sessionRow(s) {
+    const item = document.createElement('div');
+    const renaming = state.pendingRenameId === s.id;
+    item.className = 'session-item' + (s.id === state.currentSessionId ? ' active' : '') + (s.archived ? ' archived' : '');
+    item.dataset.sessionId = s.id;
+    const sub = [s.updated_at || '', s.archived ? '已归档' : ''].filter(Boolean).join(' · ');
+    item.innerHTML = `
+      <svg class="session-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+      <div class="session-info">
+        <div class="session-title">${renaming ? '' : escapeHtml(s.title || '未命名会话')}</div>
+        <div class="session-sub">${escapeHtml(sub)}</div>
+      </div>
+      <button class="session-more" type="button" title="会话操作" aria-label="会话操作">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>
+      </button>`;
+    if (renaming) {
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.className = 'session-rename-input';
+      input.value = s.title || '';
+      input.maxLength = 60;
+      input.setAttribute('aria-label', '会话标题');
+      item.querySelector('.session-title').appendChild(input);
+      const finish = async (save) => {
+        if (state.pendingRenameId !== s.id) return;
+        state.pendingRenameId = null;
+        const next = input.value.trim();
+        if (save && next && next !== s.title) {
+          try {
+            await apiJSON('/api/sessions/rename', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: s.id, title: next }) });
+            s.title = next;
+            toast('已重命名', 'success');
+          } catch (err) { toast('重命名失败: ' + err.message, 'error'); }
+        }
+        renderSessions();
+      };
+      input.addEventListener('click', (e) => e.stopPropagation());
+      input.addEventListener('keydown', (e) => {
+        e.stopPropagation();
+        if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+        else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+      });
+      input.addEventListener('blur', () => finish(true));
+      setTimeout(() => { input.focus(); input.select(); }, 20);
+    }
+    item.addEventListener('click', (e) => {
+      if (e.target.closest('.session-more') || e.target.closest('.session-rename-input')) return;
+      switchSession(s.id);
+    });
+    item.querySelector('.session-more').addEventListener('click', (e) => {
+      e.stopPropagation();
+      openSessionMenu(e.currentTarget, s);
+    });
+    return item;
+  }
+
   function renderSessions() {
-    const list = $('sessionList'); list.innerHTML = '';
+    const list = $('sessionList'); if (!list) return;
+    list.innerHTML = '';
     const active = state.sessions.find((s) => s.id === state.currentSessionId);
     $('currentSessionTitle').textContent = active ? active.title : '默认会话';
-    state.sessions.forEach((s) => {
-      const item = document.createElement('div');
-      item.className = 'session-item' + (s.id === state.currentSessionId ? ' active' : '');
-      item.innerHTML = `
-        <svg class="session-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
-        <div class="session-info"><div class="session-title">${escapeHtml(s.title)}</div><div class="session-sub">${escapeHtml(s.updated_at || '')}</div></div>
-        <button class="session-del" type="button" title="删除会话">✕</button>`;
-      item.addEventListener('click', (e) => { if (!e.target.closest('.session-del')) switchSession(s.id); });
-      item.querySelector('.session-del').addEventListener('click', (e) => {
-        e.stopPropagation(); state.pendingDeleteId = s.id;
-        $('deleteModalDesc').textContent = `确定删除会话「${s.title}」吗？`;
-        openModal('deleteModal');
-      });
-      list.appendChild(item);
-    });
+    const live = state.sessions.filter((s) => !s.archived);
+    const archived = state.sessions.filter((s) => s.archived);
+    if (!live.length && !archived.length) {
+      list.innerHTML = '<div class="session-empty-tip">尚无会话 · 点击上方 + 新建</div>';
+    } else {
+      live.forEach((s) => list.appendChild(sessionRow(s)));
+      if (archived.length) {
+        const head = document.createElement('div');
+        head.className = 'session-archived-head' + (state.archivedOpen ? ' open' : '');
+        head.innerHTML = `<svg class="caret" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="9 6 15 12 9 18"/></svg><span>已归档</span><span class="session-archived-count">${archived.length}</span>`;
+        head.addEventListener('click', () => { state.archivedOpen = !state.archivedOpen; renderSessions(); });
+        list.appendChild(head);
+        if (state.archivedOpen) archived.forEach((s) => list.appendChild(sessionRow(s)));
+      }
+    }
     SessionTabs.render();
   }
+
+  function openSessionMenu(btn, s) {
+    const menu = $('sessionMenu'); if (!menu) return;
+    const icons = {
+      edit: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>',
+      archive: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="5" rx="1"/><path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8"/><path d="M10 12h4"/></svg>',
+      unarchive: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="5" rx="1"/><path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8"/><path d="M12 18v-6"/><polyline points="9 15 12 12 15 15"/></svg>',
+      trash: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>',
+    };
+    const items = [
+      { act: 'rename', icon: 'edit', label: '重命名' },
+      s.archived ? { act: 'unarchive', icon: 'unarchive', label: '取消归档' } : { act: 'archive', icon: 'archive', label: '归档' },
+      { act: 'delete', icon: 'trash', label: '删除', danger: true },
+    ];
+    menu.innerHTML = items.map((it) => `<button class="ws-menu-item ${it.danger ? 'danger' : ''}" type="button" data-session-menu="${it.act}">${icons[it.icon]}<span>${it.label}</span></button>`).join('');
+    menu.classList.add('open');
+    menu.style.display = 'flex';
+    placeFloatingMenu(menu, btn, 170);
+    menu.onclick = async (e) => {
+      const item = e.target.closest('[data-session-menu]'); if (!item) return;
+      const act = item.dataset.sessionMenu;
+      closeSessionMenu();
+      if (act === 'rename') {
+        if (state.busy) { toast('当前有任务在执行中，完成后再试', 'info'); return; }
+        state.pendingRenameId = s.id;
+        renderSessions();
+      } else if (act === 'archive' || act === 'unarchive') {
+        const wasCurrent = s.id === state.currentSessionId;
+        if (state.busy && wasCurrent) { toast('当前有任务在执行中，完成后再试', 'info'); return; }
+        try {
+          await apiJSON('/api/sessions/archive', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: s.id, archived: act === 'archive' }) });
+          await loadSessions();
+          if (wasCurrent && act === 'archive') {
+            if (state.currentSessionId) { await loadSessionMessages(state.currentSessionId); }
+            else { clearChatMessages(); updateContextPill(0); }
+          }
+          toast(act === 'archive' ? '已归档会话' : '已取消归档', 'success');
+        } catch (err) { toast('操作失败: ' + err.message, 'error'); }
+      } else if (act === 'delete') {
+        state.pendingDeleteId = s.id;
+        $('deleteModalDesc').textContent = `确定删除会话「${s.title}」吗？删除后不可恢复。`;
+        openModal('deleteModal');
+      }
+    };
+  }
+
   async function loadSessionMessages(id) {
     if (!id) return;
     try {
@@ -1259,6 +1381,7 @@
   }
   async function switchSession(id) {
     if (state.busy || id === state.currentSessionId) return;
+    closeSessionMenu();
     try {
       await apiJSON('/api/sessions/switch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }) });
       state.currentSessionId = id; renderSessions(); await loadSessionMessages(id);
@@ -1276,6 +1399,7 @@
     try {
       const data = await apiJSON('/api/sessions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title }) });
       closeModal('newSessionModal'); state.currentSessionId = data.id;
+      state.archivedOpen = false;
       clearChatMessages(); updateContextPill(0); await loadSessions();
     } catch (e) { toast('新建失败: ' + e.message, 'error'); }
   });
@@ -1284,11 +1408,38 @@
     const id = state.pendingDeleteId; if (!id) return;
     try {
       await apiJSON('/api/sessions', { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }) });
-      closeModal('deleteModal'); state.pendingDeleteId = null;
-      if (id === state.currentSessionId) clearChatMessages();
-      await loadSessions(); toast('已删除', 'success');
+      closeModal('deleteModal');
+      state.pendingDeleteId = null;
+      if (state.pendingRenameId === id) state.pendingRenameId = null;
+      const wasCurrent = id === state.currentSessionId;
+      await loadSessions();
+      if (wasCurrent) {
+        const next = state.sessions.find((s) => !s.archived);
+        if (next) {
+          try {
+            await apiJSON('/api/sessions/switch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: next.id }) });
+            state.currentSessionId = next.id;
+            renderSessions();
+            await loadSessionMessages(next.id);
+          } catch { clearChatMessages(); updateContextPill(0); }
+        } else {
+          clearChatMessages(); updateContextPill(0);
+          try {
+            const created = await apiJSON('/api/sessions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: '新会话' }) });
+            state.currentSessionId = created.id || null;
+            await loadSessions();
+          } catch {}
+        }
+      }
+      toast('已删除', 'success');
     } catch (e) { toast('删除失败: ' + e.message, 'error'); }
   });
+  document.addEventListener('click', (e) => {
+    const menu = $('sessionMenu');
+    if (menu && menu.classList.contains('open') && !e.target.closest('#sessionMenu') && !e.target.closest('.session-more')) closeSessionMenu();
+  });
+  window.addEventListener('resize', () => closeSessionMenu());
+  if ($('sessionList')) $('sessionList').addEventListener('scroll', () => closeSessionMenu(), true);
 
   $('btnTheme').addEventListener('click', () => applyTheme(state.theme === 'dark' ? 'light' : 'dark'));
 

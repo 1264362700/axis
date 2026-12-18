@@ -96,6 +96,12 @@ type Server struct {
 	wsMu       sync.Mutex
 	wsProjects []string
 	wsLoaded   bool
+
+	// 会话扩展元数据（归档标记 + 占位标题自动生成）：桥接层维护，不改变核心会话文件格式。
+	sessMu         sync.Mutex
+	sessArchived   map[string]bool
+	sessMetaLoaded bool
+	sessMetaFile   string // 仅测试注入：覆盖默认的 axis/sessions_meta.json 路径
 }
 
 // New 创建统一服务实例，mode 通常为 "web" 或 "desktop"。
@@ -109,6 +115,7 @@ func New(ag *agent2.Agent, mode string) *Server {
 		confirms:      make(map[string]confirmEntry),
 		planApprovals: make(map[string]chan planDecision),
 		askUsers:      make(map[string]chan agent2.AskUserResponse),
+		sessArchived:  make(map[string]bool),
 	}
 }
 
@@ -137,6 +144,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/sessions/{id}/messages", s.handleSessionMessages)
 	mux.HandleFunc("POST /api/sessions", s.handleNewSession)
 	mux.HandleFunc("POST /api/sessions/switch", s.handleSwitchSession)
+	mux.HandleFunc("POST /api/sessions/rename", s.handleRenameSession)
+	mux.HandleFunc("POST /api/sessions/archive", s.handleArchiveSession)
 	mux.HandleFunc("POST /api/sessions/rollback", s.handleRollback)
 	mux.HandleFunc("DELETE /api/sessions", s.handleDeleteSession)
 	mux.HandleFunc("GET /api/rag/status", s.handleRAGStatus)
@@ -344,28 +353,289 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]interface{}{"sessions": []interface{}{}, "current": s.agent.CurrentSessionID()})
 		return
 	}
+	current := s.agent.CurrentSessionID()
 	sessions := s.agent.ListSessions()
 	sort.Slice(sessions, func(i, j int) bool {
 		return sessions[i].UpdatedAt.After(sessions[j].UpdatedAt)
 	})
+	archived := s.sessionArchivedSet()
 	type sessionInfo struct {
 		ID        string `json:"id"`
 		Title     string `json:"title"`
 		CreatedAt string `json:"created_at"`
 		UpdatedAt string `json:"updated_at"`
 		Count     int    `json:"count"`
+		Archived  bool   `json:"archived"`
 	}
 	list := make([]sessionInfo, 0, len(sessions))
 	for _, se := range sessions {
+		// 占位标题（「默认会话」「新会话」等）且已有对话时，按首条用户消息自动生成标题。
+		if sessionPlaceholderTitle(se.Title) {
+			if t := deriveSessionTitle(se.Messages); t != "" {
+				se.Title = t
+				_ = s.writeSessionFile(se)
+			}
+		}
+		// 过滤每次启动由核心新建的空占位会话（非当前会话、无对话内容）。
+		if se.ID != current && !hasConversation(se.Messages) && sessionPlaceholderTitle(se.Title) {
+			continue
+		}
 		list = append(list, sessionInfo{
 			ID:        se.ID,
 			Title:     se.Title,
 			CreatedAt: se.CreatedAt.Format("2006-01-02 15:04:05"),
 			UpdatedAt: se.UpdatedAt.Format("01-02 15:04"),
 			Count:     len(se.Messages),
+			Archived:  archived[se.ID],
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{"sessions": list, "current": s.agent.CurrentSessionID()})
+	writeJSON(w, http.StatusOK, map[string]interface{}{"sessions": list, "current": current})
+}
+
+// sessionPlaceholderTitle 判断会话标题是否为默认占位名称。
+func sessionPlaceholderTitle(title string) bool {
+	switch strings.TrimSpace(title) {
+	case "", "默认会话", "新会话", "未命名会话", "Untitled":
+		return true
+	}
+	return false
+}
+
+// hasConversation 判断会话中是否存在实际的用户/助手消息。
+func hasConversation(msgs []agent2.Message) bool {
+	for _, m := range msgs {
+		if m.Role == "user" || m.Role == "assistant" {
+			return true
+		}
+	}
+	return false
+}
+
+// deriveSessionTitle 从会话消息中提取首条用户消息作为标题（首行、压缩空白、超长截断）。
+func deriveSessionTitle(msgs []agent2.Message) string {
+	for _, m := range msgs {
+		if m.Role != "user" {
+			continue
+		}
+		text := strings.TrimSpace(m.Message)
+		if text == "" {
+			continue
+		}
+		if i := strings.IndexAny(text, "\r\n"); i >= 0 {
+			text = text[:i]
+		}
+		text = strings.Join(strings.Fields(text), " ")
+		// 去掉常见的 markdown 前缀，避免标题以 #/-/` 开头
+		text = strings.TrimLeft(text, "#>-*` ")
+		if text == "" {
+			continue
+		}
+		runes := []rune(text)
+		if len(runes) > 28 {
+			text = string(runes[:28]) + "…"
+		}
+		return text
+	}
+	return ""
+}
+
+// sessionMetaPath 返回会话扩展元数据文件路径（用户配置目录 axis/sessions_meta.json）。
+func (s *Server) sessionMetaPath() string {
+	if s.sessMetaFile != "" {
+		return s.sessMetaFile
+	}
+	dir, err := os.UserConfigDir()
+	if err != nil || dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "axis", "sessions_meta.json")
+}
+
+// ensureSessionMetaLocked 首次访问时加载归档会话集合（调用方需持有 sessMu）。
+func (s *Server) ensureSessionMetaLocked() {
+	if s.sessMetaLoaded {
+		return
+	}
+	s.sessMetaLoaded = true
+	if s.sessArchived == nil {
+		s.sessArchived = make(map[string]bool)
+	}
+	raw, err := os.ReadFile(s.sessionMetaPath())
+	if err != nil {
+		return
+	}
+	var meta struct {
+		Archived []string `json:"archived"`
+	}
+	if json.Unmarshal(raw, &meta) != nil {
+		return
+	}
+	for _, id := range meta.Archived {
+		if strings.TrimSpace(id) != "" {
+			s.sessArchived[id] = true
+		}
+	}
+}
+
+func (s *Server) saveSessionMetaLocked() {
+	path := s.sessionMetaPath()
+	if path == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return
+	}
+	ids := make([]string, 0, len(s.sessArchived))
+	for id, on := range s.sessArchived {
+		if on {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	raw, err := json.MarshalIndent(map[string]any{"archived": ids}, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(path, raw, 0o644)
+}
+
+// sessionArchivedSet 返回当前归档会话 ID 集合副本。
+func (s *Server) sessionArchivedSet() map[string]bool {
+	s.sessMu.Lock()
+	defer s.sessMu.Unlock()
+	s.ensureSessionMetaLocked()
+	out := make(map[string]bool, len(s.sessArchived))
+	for id, on := range s.sessArchived {
+		if on {
+			out[id] = true
+		}
+	}
+	return out
+}
+
+// writeSessionFile 把会话写回核心会话目录（保持 UpdatedAt 不变，用于重命名与自动标题）。
+func (s *Server) writeSessionFile(se *agent2.Session) error {
+	if se == nil || s.agent.MemoryStore == nil {
+		return errors.New("会话存储未启用")
+	}
+	raw, err := json.MarshalIndent(se, "", "  ")
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(s.agent.MemoryStore.Dir, se.ID+".json")
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return os.WriteFile(path, raw, 0o644)
+	}
+	return nil
+}
+
+func (s *Server) handleRenameSession(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID    string `json:"id"`
+		Title string `json:"title"`
+	}
+	if err := readJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	title := strings.Join(strings.Fields(strings.TrimSpace(req.Title)), " ")
+	if title == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "会话标题不能为空"})
+		return
+	}
+	if runes := []rune(title); len(runes) > 60 {
+		title = string(runes[:60])
+	}
+	if !s.agent.EnableMemory || s.agent.MemoryStore == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "记忆功能未启用"})
+		return
+	}
+	se, ok := s.agent.MemoryStore.Get(req.ID)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]interface{}{"error": "会话不存在"})
+		return
+	}
+	se.Title = title
+	if err := s.writeSessionFile(se); err != nil {
+		writeInternalError(w, "重命名会话失败", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "id": se.ID, "title": title})
+}
+
+func (s *Server) handleArchiveSession(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID       string `json:"id"`
+		Archived *bool  `json:"archived"`
+	}
+	if err := readJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	if strings.TrimSpace(req.ID) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "缺少会话 id"})
+		return
+	}
+	if !s.agent.EnableMemory || s.agent.MemoryStore == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "记忆功能未启用"})
+		return
+	}
+	if _, ok := s.agent.MemoryStore.Get(req.ID); !ok {
+		writeJSON(w, http.StatusNotFound, map[string]interface{}{"error": "会话不存在"})
+		return
+	}
+	archived := true
+	if req.Archived != nil {
+		archived = *req.Archived
+	}
+	s.sessMu.Lock()
+	s.ensureSessionMetaLocked()
+	if archived {
+		s.sessArchived[req.ID] = true
+	} else {
+		delete(s.sessArchived, req.ID)
+	}
+	s.saveSessionMetaLocked()
+	s.sessMu.Unlock()
+
+	// 归档当前会话时自动切换：优先切到最近的非归档会话，没有则新建一个会话。
+	if archived && req.ID == s.agent.CurrentSessionID() {
+		if next := s.pickNextActiveSession(req.ID); next != "" {
+			_ = s.agent.SwitchSession(next)
+		} else if err := s.agent.NewSession("新会话"); err != nil {
+			writeInternalError(w, "切换会话失败", err)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":       true,
+		"archived": archived,
+		"current":  s.agent.CurrentSessionID(),
+	})
+}
+
+// pickNextActiveSession 返回除 skipID 外最近更新的未归档且有内容的会话 ID。
+func (s *Server) pickNextActiveSession(skipID string) string {
+	archived := s.sessionArchivedSet()
+	sessions := s.agent.ListSessions()
+	sort.Slice(sessions, func(i, j int) bool {
+		return sessions[i].UpdatedAt.After(sessions[j].UpdatedAt)
+	})
+	for _, se := range sessions {
+		if se.ID == skipID || archived[se.ID] {
+			continue
+		}
+		if !hasConversation(se.Messages) && sessionPlaceholderTitle(se.Title) {
+			continue
+		}
+		return se.ID
+	}
+	return ""
 }
 
 type viewMsg struct {
@@ -485,6 +755,13 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		writeInternalError(w, "删除会话失败", err)
 		return
 	}
+	s.sessMu.Lock()
+	s.ensureSessionMetaLocked()
+	if s.sessArchived[req.ID] {
+		delete(s.sessArchived, req.ID)
+		s.saveSessionMetaLocked()
+	}
+	s.sessMu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]interface{}{"deleted": req.ID})
 }
 
