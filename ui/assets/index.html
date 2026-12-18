@@ -70,10 +70,10 @@
         </nav>
 
         <aside class="left-panel">
-          <div class="workspace-switcher cap-off" data-cap="host-fs">
+          <div class="workspace-switcher">
             <span class="ws-label">本地工作区</span>
             <span class="ws-path" id="wsPath">—</span>
-            <button class="ws-btn" id="btnSwitchWorkspace" type="button" title="切换工作区目录（需桌面桥接）">切换</button>
+            <button class="ws-btn" id="btnSwitchWorkspace" type="button" title="切换工作区目录">切换</button>
           </div>
           <!-- View 1: Sessions -->
           <div class="left-view active" id="view-sessions">
@@ -371,6 +371,26 @@
         <span class="sb-item sb-coin" id="sbTokens">Tokens: 0</span>
       </div>
     </footer>
+  </div>
+
+  <!-- Web 端工作区目录选择器（桌面端走原生对话框，不弹此窗） -->
+  <div class="modal-overlay" id="workspaceModal" hidden>
+    <div class="modal-card ws-modal">
+      <div class="modal-head">选择工作区目录</div>
+      <div class="modal-body ws-body">
+        <div class="ws-nav">
+          <input type="text" id="wsPathInput" spellcheck="false" autocomplete="off" placeholder="输入目录路径，回车前往">
+          <button class="ghost-btn" id="wsGoBtn" type="button">前往</button>
+        </div>
+        <div class="ws-roots" id="wsRoots"></div>
+        <div class="ws-dir-list" id="wsDirList"></div>
+      </div>
+      <div class="modal-foot ws-foot">
+        <span class="ws-current" id="wsCurrentPath"></span>
+        <button class="ghost-btn" id="wsCancelBtn" type="button">取消</button>
+        <button class="primary-btn" id="wsChooseBtn" type="button">选择此目录</button>
+      </div>
+    </div>
   </div>
 
   <!-- 新建 / 删除确认弹窗 -->

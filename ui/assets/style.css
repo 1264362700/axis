@@ -730,3 +730,24 @@ html[data-theme="light"] .center-pane {
   .quick-grid { grid-template-columns: 1fr; }
   .brand-cn, .session-crumb, .sep-slash { display: none; }
 }
+
+/* ---------- 工作区目录选择器（Web 端） ---------- */
+.ws-modal { max-width: 560px; }
+.ws-body { gap: 10px; }
+.ws-nav { display: flex; align-items: center; gap: 8px; }
+.ws-nav input { flex: 1; min-width: 0; font-family: var(--font-mono); font-size: 12px; padding: 8px 11px; }
+.ws-nav .ghost-btn { flex-shrink: 0; padding: 8px 13px; }
+.ws-roots { display: flex; flex-wrap: wrap; gap: 6px; }
+.ws-root { border: 1px solid var(--border); background: transparent; color: var(--text-secondary); font-size: 11px; border-radius: 999px; padding: 3px 11px; cursor: pointer; transition: all var(--dur-fast); }
+.ws-root:hover { background: var(--bg-hover); color: var(--text-primary); border-color: var(--border-strong); }
+.ws-root.active { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+.ws-dir-list { height: 300px; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-app); padding: 4px; display: flex; flex-direction: column; gap: 2px; }
+.ws-dir-row { display: flex; align-items: center; gap: 8px; width: 100%; flex-shrink: 0; border: none; background: transparent; color: var(--text-primary); font-size: 12.5px; padding: 7px 10px; border-radius: 8px; cursor: pointer; text-align: left; transition: background var(--dur-fast); }
+.ws-dir-row:hover { background: var(--bg-hover); }
+.ws-dir-icon { width: 15px; height: 15px; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; color: var(--text-muted); }
+.ws-dir-row:not(.ws-dir-up) .ws-dir-icon { background-repeat: no-repeat; background-size: contain; background-position: center; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23a1a1a1' stroke-width='1.9'%3E%3Cpath d='M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z'/%3E%3C/svg%3E"); }
+.ws-dir-up { color: var(--text-secondary); }
+.ws-dir-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ws-dir-empty { padding: 22px 12px; text-align: center; font-size: 12px; color: var(--text-muted); }
+.ws-foot { align-items: center; }
+.ws-current { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; font-family: var(--font-mono); font-size: 10.5px; color: var(--text-muted); }
