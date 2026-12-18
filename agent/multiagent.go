@@ -22,7 +22,7 @@ import (
 
 const (
 	subAgentTaskTimeout = 180 * time.Second // 单个子任务超时
-	subAgentMaxStep     = 12                // 子 Agent 最大推理步数
+	subAgentMaxStep     = 0                 // 子 Agent 默认不限步数（由任务超时与 Doom Loop 熔断兜底）
 )
 
 // SubAgentTool 把一个子 Agent 包装成工具。
@@ -114,12 +114,19 @@ func (a *Agent) newChildAgentWithConfig(systemPrompt string, allowedTools []stri
 		sessionAllowMap[k] = true
 	}
 
+	childMaxStep := a.SubAgentMaxStep
+	if childMaxStep <= 0 {
+		childMaxStep = subAgentMaxStep
+	}
+
 	child := &Agent{
 		SystemPrompt:             systemPrompt,
 		Model:                    a.Model,
 		BaseUrl:                  a.BaseUrl,
 		ApiKey:                   a.ApiKey,
-		MaxStep:                  subAgentMaxStep,
+		MaxStep:                  childMaxStep,
+		AdaptiveSteps:            a.AdaptiveSteps,
+		StepExtendSize:           a.StepExtendSize,
 		MaxHistory:               a.MaxHistory,
 		MaxContextTokens:         a.MaxContextTokens,
 		Profile:                  a.Profile,
@@ -142,6 +149,7 @@ func (a *Agent) newChildAgentWithConfig(systemPrompt string, allowedTools []stri
 		OnToolConfirm:            a.OnToolConfirm,
 		OnToolConfirmWithContext: a.OnToolConfirmWithContext,
 		OnToolEvent:              a.OnToolEvent,
+		Events:                   a.Events,
 		riskyTools:               a.riskyTools,
 	}
 

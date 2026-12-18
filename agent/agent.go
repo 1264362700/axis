@@ -34,7 +34,10 @@ type Agent struct {
 	Messages         []Message `json:"messages"`
 	Client           *http.Client
 	registry         *tool.Registry
-	MaxStep            int64        `json:"max_step"`
+	MaxStep            int64        `json:"max_step"` // <=0 表示不限步数（受 Doom Loop 熔断、MaxRunDuration 与 TokenBudget 兜底）
+	SubAgentMaxStep    int64        `json:"sub_agent_max_step,omitempty"`
+	AdaptiveSteps      bool         `json:"adaptive_steps,omitempty"`
+	StepExtendSize     int          `json:"step_extend_size,omitempty"`
 	MaxHistory         int          `json:"max_history"`
 	MaxContextTokens   int          `json:"max_context_tokens"`
 	Profile            string       `json:"profile"`
@@ -85,6 +88,13 @@ type Agent struct {
 	// ToolDiscovery 动态工具发现控制器（超出阈值时仅挂载核心工具，通过 search_tools 按需解锁）。
 	ToolDiscovery *ToolDiscovery `json:"-"`
 
+	// Events 统一事件总线（广播推理、工具、状态、队列、容灾与轨迹事件，保留各 On* 回调兼容）。
+	Events *EventBus `json:"-"`
+
+	// mcpMu / mcpClients 记录已启动的 MCP 客户端，供 Agent.Close() 优雅回收子进程。
+	mcpMu      sync.Mutex
+	mcpClients []*MCPClient
+
 	// TraceDir 运行态 JSONL 轨迹目录（默认 ~/.goagent/traces）。
 	TraceDir string `json:"-"`
 	// DisableTrace 关闭磁盘轨迹记录。
@@ -117,6 +127,9 @@ type Agent struct {
 
 	// OnStepsUpdate 任务步骤清单更新时回调，供 UI 展示 Live Task Checklist。
 	OnStepsUpdate func(steps []TaskStep)
+
+	// OnStepBudgetReached 当显式设置了 MaxStep > 0 且即将耗尽时回调；返回 >0 表示动态追加步数继续执行。
+	OnStepBudgetReached func(currentStep, maxStep int) int `json:"-"`
 
 	// UndoLastFileChange 撤销最近一次磁盘文件改动（由 bootstrap 绑定到 FileSandbox.History）。
 	UndoLastFileChange func() (string, error)
@@ -312,12 +325,20 @@ func (a *Agent) GetSessionMessages(id string) ([]Message, error) {
 	return out, nil
 }
 
-// DeleteSession 删除会话
+// DeleteSession 删除会话（若删除当前会话则同步清空 CurrentSession 引用）。
 func (a *Agent) DeleteSession(id string) error {
+	a.runMu.Lock()
+	defer a.runMu.Unlock()
 	if !a.EnableMemory || a.MemoryStore == nil {
 		return fmt.Errorf("记忆功能未启用")
 	}
-	return a.MemoryStore.Delete(id)
+	if err := a.MemoryStore.Delete(id); err != nil {
+		return err
+	}
+	if a.CurrentSession != nil && a.CurrentSession.ID == id {
+		a.CurrentSession = nil
+	}
+	return nil
 }
 
 // CurrentSessionID 返回当前会话 ID（供 UI 使用）
@@ -392,7 +413,7 @@ func (a *Agent) RAGStatus() map[string]interface{} {
 		"chunks": 0,
 	}
 	if a.RAGStore != nil {
-		status["chunks"] = len(a.RAGStore.Chunks)
+		status["chunks"] = a.RAGStore.ChunkCount()
 	}
 	return status
 }
@@ -534,6 +555,7 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 		if a.OnInputInjected != nil {
 			a.OnInputInjected(q)
 		}
+		a.emitEvent(EventInputInjected, q)
 		_ = a.saveMessages()
 	}
 
@@ -547,28 +569,28 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 
 	var full strings.Builder
 	maxSteps := int(a.MaxStep)
-	if maxSteps <= 0 {
-		maxSteps = 25
+	unlimited := maxSteps <= 0
+	if unlimited {
+		maxSteps = 0
 	}
-	hardCap := maxSteps * 2
 	lastFP := ""
 	repeatCount := 0
 	var recentFPs []string
 	consecutiveErrRounds := 0
+	doomStrikes := 0
+	const maxDoomStrikes = 3
 	nearLimitWarned := false
 	durationExceeded := false
+	doomLoopExceeded := false
 	actualSteps := 0
 	extendBudget := func(delta int) {
-		if delta <= 0 || maxSteps >= hardCap {
+		if unlimited || delta <= 0 {
 			return
 		}
 		maxSteps += delta
-		if maxSteps > hardCap {
-			maxSteps = hardCap
-		}
 	}
 
-	for i := 0; i < maxSteps; i++ {
+	for i := 0; unlimited || i < maxSteps; i++ {
 		if runCtx.Err() != nil {
 			stopReason = "interrupted"
 			return "", a.wrapInterruptError(runCtx.Err())
@@ -606,7 +628,7 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 			_ = a.saveMessages()
 		}
 
-		if maxSteps >= 4 && i == maxSteps-2 && !nearLimitWarned {
+		if !unlimited && maxSteps >= 4 && i == maxSteps-2 && !nearLimitWarned {
 			nearLimitWarned = true
 			a.Messages = append(a.Messages, Message{
 				Role:    "system",
@@ -694,7 +716,7 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 		if len(reply.ToolCalls) == 0 {
 			repeatCount = 0
 			lastFP = ""
-			if n := injectByModes(InputModeSteer, InputModeInject); n > 0 && maxSteps < hardCap {
+			if n := injectByModes(InputModeSteer, InputModeInject); n > 0 {
 				extendBudget(n)
 				if full.Len() > 0 && onChunk != nil {
 					onChunk("\n\n")
@@ -702,7 +724,7 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 				}
 				continue
 			}
-			if next, ok := a.popNextFollowUp(); ok && maxSteps < hardCap {
+			if next, ok := a.popNextFollowUp(); ok {
 				injectOne(next)
 				extendBudget(1)
 				if full.Len() > 0 && onChunk != nil {
@@ -748,7 +770,9 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 		a.Messages = append(a.Messages, toolResults...)
 
 		// Doom Loop 检测：连续 3 轮相同指纹、A-B-A-B 交替死循环、或连续 3 轮工具全报错时注入纠偏提示
+		triggeredDoomThisStep := false
 		fp := toolCallFingerprint(reply.ToolCalls)
+		fpChanged := fp != lastFP
 		if fp == lastFP && fp != "" {
 			repeatCount++
 		} else {
@@ -763,6 +787,8 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 				Message: "【系统纠偏】你已连续 3 轮执行完全相同的工具调用。请停止重复操作，更换排查思路、调整参数，或直接向用户说明当前遇到的阻塞原因。",
 			})
 			repeatCount = 0
+			doomStrikes++
+			triggeredDoomThisStep = true
 		}
 
 		if fp != "" {
@@ -778,10 +804,13 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 					Message: "【系统纠偏】检测到你在两个工具操作间交替循环且未取得新进展。请停止重复切换，直接基于已有信息收敛答案或说明阻塞原因。",
 				})
 				recentFPs = nil
+				doomStrikes++
+				triggeredDoomThisStep = true
 			}
 		}
 
-		if allToolErrors(toolResults) {
+		allErrThisRound := allToolErrors(toolResults)
+		if allErrThisRound {
 			consecutiveErrRounds++
 			if consecutiveErrRounds >= 3 {
 				log.Warn("检测到连续多轮工具全部失败，注入刹车提示", "rounds", consecutiveErrRounds)
@@ -791,14 +820,23 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 					Message: "【系统纠偏】工具已连续多轮执行失败，请停止盲目重试，分析根因或直接如实向用户说明阻塞原因。",
 				})
 				consecutiveErrRounds = 0
+				doomStrikes++
+				triggeredDoomThisStep = true
 			}
 		} else {
 			consecutiveErrRounds = 0
+			if fpChanged && !triggeredDoomThisStep {
+				doomStrikes = 0
+			}
 		}
 
 		_ = a.saveMessages()
 		if runCtx.Err() != nil {
 			return "", a.wrapInterruptError(runCtx.Err())
+		}
+		if doomStrikes >= maxDoomStrikes {
+			doomLoopExceeded = true
+			break
 		}
 		if a.consumeSteerPending() {
 			n := injectByModes(InputModeSteer, InputModeInject)
@@ -806,11 +844,44 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 		} else if n := injectByModes(InputModeSteer, InputModeInject); n > 0 {
 			extendBudget(n)
 		}
+
+		// 若设置了显式 MaxStep 且本步即将耗尽：在仍有进展时自适应扩容，或交由 OnStepBudgetReached 回调决定
+		if !unlimited && i+1 >= maxSteps {
+			if a.AdaptiveSteps && !triggeredDoomThisStep && !allErrThisRound {
+				chunk := a.StepExtendSize
+				if chunk <= 0 {
+					chunk = 20
+				}
+				maxSteps += chunk
+				nearLimitWarned = false
+				a.RecordTrace(TraceEvent{
+					Type:   "step_budget_extended",
+					Step:   i + 1,
+					Status: "adaptive",
+					Detail: fmt.Sprintf("+%d -> %d", chunk, maxSteps),
+				})
+			} else if a.OnStepBudgetReached != nil {
+				if extra := a.OnStepBudgetReached(i+1, maxSteps); extra > 0 {
+					maxSteps += extra
+					nearLimitWarned = false
+					a.RecordTrace(TraceEvent{
+						Type:   "step_budget_extended",
+						Step:   i + 1,
+						Status: "hook",
+						Detail: fmt.Sprintf("+%d -> %d", extra, maxSteps),
+					})
+				}
+			}
+		}
 	}
 
-	// 步数上限或运行总时长软着陆：禁止继续调用工具，请求模型汇总已完成内容与未完成原因，避免直接报错丢弃前序工作
+	// 步数上限、死循环熔断或运行总时长软着陆：禁止继续调用工具，请求模型汇总已完成内容与未完成原因，避免直接报错丢弃前序工作
 	wrapPrompt := "【步数上限软着陆】已达到本轮工具调用步数上限，请不要再调用任何工具，直接基于目前已收集到的全部信息与结果，清晰总结已完成的工作、当前结论以及尚未完成的部分（如有）。"
-	if durationExceeded {
+	if doomLoopExceeded {
+		stopReason = "doom_loop_wrapup"
+		wrapPrompt = "【死循环熔断软着陆】系统检测到连续多次重复调用或工具报错仍未收敛，已自动熔断工具循环。请不要再调用任何工具，直接基于目前已收集到的信息，向用户总结已完成内容、当前阻塞原因与后续建议。"
+		log.Warn("多次触发 Doom Loop 仍未收敛，触发无工具软着陆总结", "strikes", doomStrikes)
+	} else if durationExceeded {
 		stopReason = "max_duration_wrapup"
 		wrapPrompt = "【运行超时软着陆】已达到单次运行最长时长预算，请不要再调用任何工具，直接基于目前已收集到的全部信息与结果，清晰总结已完成的工作、当前结论以及尚未完成的部分（如有）。"
 		log.Warn("达到运行总时长预算，触发无工具软着陆总结", "max_duration", a.MaxRunDuration)
@@ -845,6 +916,9 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 			return full.String(), nil
 		}
 		return wrapReply.Message, nil
+	}
+	if doomLoopExceeded {
+		return "", fmt.Errorf("检测到连续工具循环未收敛，已触发安全熔断")
 	}
 	if durationExceeded {
 		return "", fmt.Errorf("超出单次运行最长时间预算: %s", a.MaxRunDuration)
@@ -937,11 +1011,19 @@ func (a *Agent) GetToolDefinitions() []ModelTool {
 	return all
 }
 
-// NewAgent 构造 Agent，配置从环境变量读取：MODEL/MODELS/API_KEY/BASE_URL/MAX_STEP/SYSTEM_PROMPT
+// NewAgent 构造 Agent，配置从环境变量读取：MODEL/MODELS/API_KEY/BASE_URL/MAX_STEP/MAX_RUN_DURATION/SYSTEM_PROMPT
 func NewAgent() *Agent {
-	maxStep, err := strconv.ParseInt(os.Getenv("MAX_STEP"), 10, 64)
+	maxStep, err := strconv.ParseInt(strings.TrimSpace(os.Getenv("MAX_STEP")), 10, 64)
 	if err != nil || maxStep <= 0 {
-		maxStep = 25
+		maxStep = 0 // 默认不限步数，由 Doom Loop 熔断、MaxRunDuration 与 TokenBudget 兜底
+	}
+	maxRunDuration := 10 * time.Minute
+	if rawDur := strings.TrimSpace(os.Getenv("MAX_RUN_DURATION")); rawDur != "" {
+		if rawDur == "0" {
+			maxRunDuration = 0
+		} else if d, dErr := time.ParseDuration(rawDur); dErr == nil && d >= 0 {
+			maxRunDuration = d
+		}
 	}
 	cwd, _ := os.Getwd()
 	systemPrompt := os.Getenv("SYSTEM_PROMPT")
@@ -965,13 +1047,14 @@ func NewAgent() *Agent {
 		defaultAPIKey:      apiKey,
 		modelEndpoints:     make(map[string]ModelEndpoint),
 		MaxStep:            maxStep,
+		StepExtendSize:     20,
 		MaxHistory:         20,
 		MaxContextTokens:   24000,
 		WorkDir:            cwd,
 		EnableFileMentions: true,
 		TokenBudget:        tokenBudget,
 		ToolTimeout:        60 * time.Second,
-		MaxRunDuration:     10 * time.Minute,
+		MaxRunDuration:     maxRunDuration,
 		ToolMaxRetries:     1,
 		PermissionMode:     PermissionAsk,
 		sessionAllowed:     make(map[string]bool),
@@ -990,6 +1073,7 @@ func NewAgent() *Agent {
 		Checkpoints:  NewCheckpointManager(defaultMaxCheckpoints),
 		ToolCache:    NewToolCache(defaultToolCacheTTL, defaultToolCacheMaxEntries),
 		DryRun:       NewDryRunManager(),
+		Events:       NewEventBus(),
 	}
 }
 
@@ -1115,6 +1199,7 @@ func (a *Agent) setSteps(steps []TaskStep) {
 	if a.OnStepsUpdate != nil {
 		a.OnStepsUpdate(cp)
 	}
+	a.emitEvent(EventSteps, cp)
 }
 
 // GetSteps 返回当前任务步骤清单副本。

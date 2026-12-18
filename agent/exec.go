@@ -86,6 +86,7 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 		if a.OnToolEvent != nil {
 			a.OnToolEvent(c, phase, detail)
 		}
+		a.emitEvent(EventTool, ToolEventData{Call: c, Phase: phase, Detail: detail})
 	}
 
 	if ctx.Err() != nil {

@@ -503,58 +503,51 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 	}
 
-	prevEvent := s.agent.OnToolEvent
-	prevConfirm := s.agent.OnToolConfirm
-	prevInjected := s.agent.OnInputInjected
-	prevReasoning := s.agent.OnReasoningChunk
-	prevSteps := s.agent.OnStepsUpdate
-	prevFailover := s.agent.OnModelFailover
+	prevConfirmWithCtx := s.agent.OnToolConfirmWithContext
+	unsub := s.agent.Subscribe(func(ev agent2.Event) {
+		switch ev.Type {
+		case agent2.EventTool:
+			td, ok := ev.Data.(agent2.ToolEventData)
+			if !ok {
+				return
+			}
+			sendEvent("tool", map[string]interface{}{
+				"id":        td.Call.ID,
+				"name":      td.Call.Function.Name,
+				"arguments": td.Call.Function.Arguments,
+				"phase":     td.Phase,
+				"detail":    td.Detail,
+			})
+			if td.Phase == "done" {
+				switch td.Call.Function.Name {
+				case "write_file", "edit_file", "delete_file", "mkdir":
+					sendEvent("fs_changed", map[string]string{"tool": td.Call.Function.Name})
+				}
+			}
+		case agent2.EventReasoning:
+			if chunk, ok := ev.Data.(string); ok {
+				sendEvent("reasoning", map[string]string{"text": chunk})
+			}
+		case agent2.EventSteps:
+			sendEvent("steps", map[string]interface{}{"steps": ev.Data})
+		case agent2.EventInputInjected:
+			if in, ok := ev.Data.(agent2.QueuedInput); ok {
+				sendEvent("injected", map[string]interface{}{
+					"message":     in.Message,
+					"attachments": in.Attachments,
+				})
+			}
+		case agent2.EventFailover:
+			sendEvent("failover", ev.Data)
+		}
+	})
 	defer func() {
-		s.agent.OnToolEvent = prevEvent
-		s.agent.OnToolConfirm = prevConfirm
-		s.agent.OnInputInjected = prevInjected
-		s.agent.OnReasoningChunk = prevReasoning
-		s.agent.OnStepsUpdate = prevSteps
-		s.agent.OnModelFailover = prevFailover
+		unsub()
+		s.agent.OnToolConfirmWithContext = prevConfirmWithCtx
 		s.agent.ClearQueuedInputs()
 	}()
 
-	s.agent.OnToolEvent = func(call agent2.ToolCall, phase string, detail string) {
-		sendEvent("tool", map[string]interface{}{
-			"id":        call.ID,
-			"name":      call.Function.Name,
-			"arguments": call.Function.Arguments,
-			"phase":     phase,
-			"detail":    detail,
-		})
-		if phase == "done" {
-			switch call.Function.Name {
-			case "write_file", "edit_file", "delete_file", "mkdir":
-				sendEvent("fs_changed", map[string]string{"tool": call.Function.Name})
-			}
-		}
-	}
-
-	s.agent.OnReasoningChunk = func(chunk string) {
-		sendEvent("reasoning", map[string]string{"text": chunk})
-	}
-
-	s.agent.OnStepsUpdate = func(steps []agent2.TaskStep) {
-		sendEvent("steps", map[string]interface{}{"steps": steps})
-	}
-
-	s.agent.OnModelFailover = func(ev agent2.FailoverEvent) {
-		sendEvent("failover", ev)
-	}
-
-	s.agent.OnInputInjected = func(in agent2.QueuedInput) {
-		sendEvent("injected", map[string]interface{}{
-			"message":     in.Message,
-			"attachments": in.Attachments,
-		})
-	}
-
-	s.agent.OnToolConfirm = func(call agent2.ToolCall) (bool, string) {
+	s.agent.OnToolConfirmWithContext = func(confirmCtx context.Context, call agent2.ToolCall) (bool, string) {
 		cid := fmt.Sprintf("cfm_%d", s.confirmID.Add(1))
 		ch := make(chan confirmDecision, 1)
 		s.confirmMu.Lock()
@@ -568,18 +561,23 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 			"arguments":    call.Function.Arguments,
 		})
 
+		cleanup := func() {
+			s.confirmMu.Lock()
+			delete(s.confirms, cid)
+			s.confirmMu.Unlock()
+		}
+
 		select {
 		case dec := <-ch:
 			return dec.Approved, dec.Reason
+		case <-confirmCtx.Done():
+			cleanup()
+			return false, "运行已中断或被新指令接管"
 		case <-r.Context().Done():
-			s.confirmMu.Lock()
-			delete(s.confirms, cid)
-			s.confirmMu.Unlock()
+			cleanup()
 			return false, "客户端已取消连接"
 		case <-time.After(2 * time.Minute):
-			s.confirmMu.Lock()
-			delete(s.confirms, cid)
-			s.confirmMu.Unlock()
+			cleanup()
 			return false, "审批超时"
 		}
 	}

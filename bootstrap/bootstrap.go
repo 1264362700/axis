@@ -238,5 +238,13 @@ func NewAgent(ctx context.Context, opts Options) (*agent2.Agent, error) {
 	ag.EnableExperiences("", ag.WorkDir)
 	ag.EnableModelFailover(60 * time.Second)
 
+	log.Info("[SECURITY] Agent 权限边界已装配",
+		"profile", profile,
+		"work_dir", ag.WorkDir,
+		"unrestricted_fs", sandbox.Unrestricted,
+		"allow_shell", runCmd.AllowShell,
+		"permission_mode", ag.GetPermissionMode(),
+	)
+
 	return ag, nil
 }

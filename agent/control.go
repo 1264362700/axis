@@ -103,12 +103,14 @@ func (a *Agent) notifyQueueChange(snapshot []QueuedInput) {
 	if a.OnQueueChange != nil {
 		a.OnQueueChange(snapshot)
 	}
+	a.emitEvent(EventQueue, snapshot)
 }
 
 func (a *Agent) notifyRunState(status RunStatus) {
 	if a.OnRunStateChange != nil {
 		a.OnRunStateChange(status)
 	}
+	a.emitEvent(EventRunState, status)
 }
 
 // EnqueueInput 将中途引导消息加入待注入队列，返回当前队列长度（不阻塞在 runMu 上）。

@@ -470,6 +470,13 @@ func (a *Agent) sendMessageStreamWithOptions(ctx context.Context, onChunk func(s
 							Timestamp:   time.Now(),
 						})
 					}
+					a.emitEvent(EventFailover, FailoverEvent{
+						FromModel:   prevModel,
+						ToModel:     candidate,
+						Reason:      reason,
+						CooldownSec: cooldownSec,
+						Timestamp:   time.Now(),
+					})
 					a.Model = candidate
 					a.applyModelEndpointLocked(candidate)
 				} else if candidate != a.Model {
@@ -659,6 +666,7 @@ func (a *Agent) sendMessageOnceForTarget(ctx context.Context, model, baseURL, ap
 						if a.OnReasoningChunk != nil {
 							a.OnReasoningChunk(rDelta)
 						}
+						a.emitEvent(EventReasoning, rDelta)
 					}
 					if delta.Content != "" {
 						sb.WriteString(delta.Content)

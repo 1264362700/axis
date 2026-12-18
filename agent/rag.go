@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/charmbracelet/log"
@@ -128,8 +129,9 @@ func (s *OpenAIEmbeddingService) Embed(ctx context.Context, texts []string) ([][
 	return out, nil
 }
 
-// RAGStore 文档知识库：切分 + 向量/TF-IDF 检索
+// RAGStore 文档知识库：切分 + 向量/TF-IDF 检索（并发读写安全）
 type RAGStore struct {
+	mu       sync.RWMutex
 	Chunks   []DocumentChunk
 	Embedder EmbeddingService // 可为 nil，退化为 TF-IDF
 	UseTFIDF bool             // true 时强制 TF-IDF（离线调试用）
@@ -137,6 +139,16 @@ type RAGStore struct {
 	tfidfIndex map[string]map[int]float64 // term -> chunkIdx -> tfidf
 	idf        map[string]float64
 	vocab      []string
+}
+
+// ChunkCount 线程安全地返回当前已加载的文档切片数量。
+func (r *RAGStore) ChunkCount() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return len(r.Chunks)
 }
 
 const (
@@ -179,8 +191,15 @@ func (r *RAGStore) LoadDirectory(ctx context.Context, dir string) (int, error) {
 	}
 	sort.Strings(files)
 
-	r.Chunks = nil
-	r.tfidfIndex = nil
+	r.mu.RLock()
+	embedder := r.Embedder
+	useTFIDF := r.UseTFIDF
+	r.mu.RUnlock()
+
+	tmp := &RAGStore{
+		Embedder: embedder,
+		UseTFIDF: useTFIDF,
+	}
 	added := 0
 	for _, f := range files {
 		text, err := os.ReadFile(f)
@@ -189,29 +208,36 @@ func (r *RAGStore) LoadDirectory(ctx context.Context, dir string) (int, error) {
 			continue
 		}
 		chunks := chunkText(string(text), f)
-		r.Chunks = append(r.Chunks, chunks...)
+		tmp.Chunks = append(tmp.Chunks, chunks...)
 		added += len(chunks)
 	}
 
 	// 尝试向量化（失败则退化 TF-IDF，不阻断启动）
-	if r.Embedder != nil && !r.UseTFIDF && len(r.Chunks) > 0 {
-		texts := make([]string, len(r.Chunks))
-		for i, c := range r.Chunks {
+	if embedder != nil && !useTFIDF && len(tmp.Chunks) > 0 {
+		texts := make([]string, len(tmp.Chunks))
+		for i, c := range tmp.Chunks {
 			texts[i] = c.Text
 		}
-		vecs, err := r.Embedder.Embed(ctx, texts)
+		vecs, err := embedder.Embed(ctx, texts)
 		if err != nil {
 			log.Warn("embedding 向量化失败，退化为 TF-IDF 检索", "err", err)
-			r.buildTFIDF()
+			tmp.buildTFIDF()
 		} else {
 			for i, v := range vecs {
-				r.Chunks[i].Embedding = v
+				tmp.Chunks[i].Embedding = v
 			}
-			log.Info("知识库向量化完成", "chunks", len(r.Chunks))
+			log.Info("知识库向量化完成", "chunks", len(tmp.Chunks))
 		}
 	} else {
-		r.buildTFIDF()
+		tmp.buildTFIDF()
 	}
+
+	r.mu.Lock()
+	r.Chunks = tmp.Chunks
+	r.tfidfIndex = tmp.tfidfIndex
+	r.idf = tmp.idf
+	r.vocab = tmp.vocab
+	r.mu.Unlock()
 	return added, nil
 }
 
@@ -336,16 +362,22 @@ func cosine(a, b []float32) float64 {
 
 // Search 检索最相关 chunk。向量可用时走余弦，否则 TF-IDF。
 func (r *RAGStore) Search(ctx context.Context, query string, topK int) ([]DocumentChunk, []float64, error) {
-	if len(r.Chunks) == 0 {
+	r.mu.RLock()
+	chunks := r.Chunks
+	embedder := r.Embedder
+	useTFIDF := r.UseTFIDF
+	r.mu.RUnlock()
+
+	if len(chunks) == 0 {
 		return nil, nil, fmt.Errorf("知识库为空，请先 LoadDirectory")
 	}
 	if topK <= 0 {
 		topK = ragTopK
 	}
-	hasVec := len(r.Chunks[0].Embedding) > 0
+	hasVec := len(chunks[0].Embedding) > 0
 
-	if hasVec && !r.UseTFIDF && r.Embedder != nil {
-		vecs, err := r.Embedder.Embed(ctx, []string{query})
+	if hasVec && !useTFIDF && embedder != nil {
+		vecs, err := embedder.Embed(ctx, []string{query})
 		if err == nil && len(vecs) == 1 {
 			qv := vecs[0]
 			type scored struct {
@@ -353,7 +385,7 @@ func (r *RAGStore) Search(ctx context.Context, query string, topK int) ([]Docume
 				score float64
 			}
 			var all []scored
-			for _, c := range r.Chunks {
+			for _, c := range chunks {
 				sc := cosine(qv, c.Embedding)
 				if sc >= ragMinVectorScore {
 					all = append(all, scored{c, sc})
@@ -375,12 +407,22 @@ func (r *RAGStore) Search(ctx context.Context, query string, topK int) ([]Docume
 		log.Warn("查询向量化失败，退化为 TF-IDF 检索", "err", err)
 	}
 
-	// TF-IDF 退化路径
-	if r.tfidfIndex == nil {
-		r.buildTFIDF()
+	// TF-IDF 退化路径（懒构建时升级写锁）
+	r.mu.RLock()
+	needBuild := r.tfidfIndex == nil
+	r.mu.RUnlock()
+	if needBuild {
+		r.mu.Lock()
+		if r.tfidfIndex == nil {
+			r.buildTFIDF()
+		}
+		r.mu.Unlock()
 	}
+
 	qTokens := tokenize(query)
 	scores := make(map[int]float64)
+	r.mu.RLock()
+	curChunks := r.Chunks
 	for _, t := range qTokens {
 		idf, ok := r.idf[t]
 		if !ok {
@@ -391,14 +433,16 @@ func (r *RAGStore) Search(ctx context.Context, query string, topK int) ([]Docume
 			scores[idx] += w
 		}
 	}
+	r.mu.RUnlock()
+
 	type scored struct {
 		chunk DocumentChunk
 		score float64
 	}
 	var all []scored
 	for idx, s := range scores {
-		if s > ragMinTFIDFScore {
-			all = append(all, scored{r.Chunks[idx], s})
+		if s > ragMinTFIDFScore && idx >= 0 && idx < len(curChunks) {
+			all = append(all, scored{curChunks[idx], s})
 		}
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].score > all[j].score })

@@ -11,6 +11,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -211,6 +212,9 @@ func (a *Agent) EnableMCP(command string, args ...string) error {
 	if err != nil {
 		return fmt.Errorf("启动 MCP 客户端: %w", err)
 	}
+	a.mcpMu.Lock()
+	a.mcpClients = append(a.mcpClients, mcpClient)
+	a.mcpMu.Unlock()
 	for _, t := range mcpClient.Tools() {
 		w := &MCPToolWrapper{
 			client: mcpClient,
@@ -226,4 +230,25 @@ func (a *Agent) EnableMCP(command string, args ...string) error {
 	}
 	log.Info("MCP 接入完成", "server", mcpClient.serverInfo.Name, "tools", len(mcpClient.Tools()))
 	return nil
+}
+
+// Close 优雅关闭所有已挂载的外部资源（如 MCP 服务子进程），可安全重复调用。
+func (a *Agent) Close() error {
+	if a == nil {
+		return nil
+	}
+	a.mcpMu.Lock()
+	clients := a.mcpClients
+	a.mcpClients = nil
+	a.mcpMu.Unlock()
+
+	var errs []error
+	for _, c := range clients {
+		if c != nil {
+			if err := c.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
