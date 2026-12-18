@@ -1,7 +1,7 @@
-package plugins
+package builtin
 
 import (
-	"agent/platform"
+	"agent/internal/platform"
 	"agent/tool"
 	"context"
 	"encoding/json"

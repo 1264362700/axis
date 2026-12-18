@@ -9,7 +9,7 @@ import (
 	"time"
 
 	agent2 "agent/agent"
-	"agent/plugins"
+	"agent/tool/builtin"
 	"agent/tool"
 
 	"github.com/charmbracelet/log"
@@ -140,16 +140,16 @@ func NewAgent(ctx context.Context, opts Options) (*agent2.Agent, error) {
 		}
 	}
 
-	sandbox := plugins.NewFileSandbox(ag.WorkDir)
+	sandbox := builtin.NewFileSandbox(ag.WorkDir)
 	sandbox.Unrestricted = opts.UnrestrictedFS || isHostProfile(profile)
 	ag.UndoLastFileChange = sandbox.History.UndoLast
 
-	runCmd := plugins.NewRunCommand(ag.WorkDir)
+	runCmd := builtin.NewRunCommand(ag.WorkDir)
 	runCmd.AllowShell = opts.AllowShell || isHostProfile(profile)
 	runCmd.Unrestricted = sandbox.Unrestricted
 
-	gitInspect := &plugins.GitInspect{WorkDir: ag.WorkDir}
-	sysInspect := &plugins.SysInspect{WorkDir: ag.WorkDir}
+	gitInspect := &builtin.GitInspect{WorkDir: ag.WorkDir}
+	sysInspect := &builtin.SysInspect{WorkDir: ag.WorkDir}
 
 	ag.ChangeWorkDir = func(dir string) (string, error) {
 		target := strings.TrimSpace(dir)
@@ -193,26 +193,26 @@ func NewAgent(ctx context.Context, opts Options) (*agent2.Agent, error) {
 	}
 
 	standardTools := []tool.Tool{
-		&plugins.Time{},
-		&plugins.ListDir{FileSandbox: sandbox},
-		&plugins.ReadFile{FileSandbox: sandbox},
-		&plugins.WriteFile{FileSandbox: sandbox},
-		&plugins.EditFile{FileSandbox: sandbox},
-		&plugins.MultiEdit{FileSandbox: sandbox},
-		&plugins.MoveFile{FileSandbox: sandbox},
-		&plugins.CopyFile{FileSandbox: sandbox},
-		&plugins.DeleteFile{FileSandbox: sandbox},
-		&plugins.Mkdir{FileSandbox: sandbox},
-		&plugins.FileInfo{FileSandbox: sandbox},
-		&plugins.GrepSearch{FileSandbox: sandbox},
-		&plugins.FindFiles{FileSandbox: sandbox},
+		&builtin.Time{},
+		&builtin.ListDir{FileSandbox: sandbox},
+		&builtin.ReadFile{FileSandbox: sandbox},
+		&builtin.WriteFile{FileSandbox: sandbox},
+		&builtin.EditFile{FileSandbox: sandbox},
+		&builtin.MultiEdit{FileSandbox: sandbox},
+		&builtin.MoveFile{FileSandbox: sandbox},
+		&builtin.CopyFile{FileSandbox: sandbox},
+		&builtin.DeleteFile{FileSandbox: sandbox},
+		&builtin.Mkdir{FileSandbox: sandbox},
+		&builtin.FileInfo{FileSandbox: sandbox},
+		&builtin.GrepSearch{FileSandbox: sandbox},
+		&builtin.FindFiles{FileSandbox: sandbox},
 		gitInspect,
 		agent2.NewUpdateStepsTool(ag),
 		agent2.NewExitPlanModeTool(ag),
 		agent2.NewAskUserTool(ag),
-		&plugins.HttpClient{},
-		&plugins.HttpRequest{},
-		&plugins.Search{},
+		&builtin.HttpClient{},
+		&builtin.HttpRequest{},
+		&builtin.Search{},
 		runCmd,
 	}
 
@@ -226,8 +226,8 @@ func NewAgent(ctx context.Context, opts Options) (*agent2.Agent, error) {
 	if isHostProfile(profile) {
 		standardTools = append(standardTools,
 			sysInspect,
-			&plugins.Clipboard{},
-			&plugins.OpenTarget{},
+			&builtin.Clipboard{},
+			&builtin.OpenTarget{},
 		)
 	}
 

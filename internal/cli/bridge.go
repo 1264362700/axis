@@ -1,4 +1,4 @@
-package bridge
+package cli
 
 import (
 	"bufio"
@@ -20,7 +20,7 @@ import (
 	"time"
 
 	"agent/agent"
-	"agent/server"
+	"agent/internal/server"
 	"agent/tool"
 
 	"github.com/chzyer/readline"

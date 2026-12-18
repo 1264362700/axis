@@ -11,8 +11,8 @@ import (
 	"time"
 
 	agent2 "agent/agent"
-	"agent/bootstrap"
-	"agent/eval"
+	"agent/internal/bootstrap"
+	"agent/internal/eval"
 )
 
 func main() {

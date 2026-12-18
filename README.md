@@ -53,23 +53,23 @@
 - **RAG（`rag.go`）**：并发安全（`sync.RWMutex`）的本地知识库，支持 OpenAI Embedding 向量检索与离线 TF-IDF 自动降级。
 - **会话持久化（`memory.go`）**：基于安全 Session ID 校验的 JSON 持久化存储（自动剥离大体积 Base64 图片）。
 - **MCP 接入（`mcp.go`）**：基于 `mark3labs/mcp-go` 接入外部 stdio MCP Server，支持 `Agent.Close()` 优雅回收子进程。
-- **标准插件库（`plugins/`）**：文件沙箱（含 `UndoLast` 撤销栈）、`grep_search` / `find_files`、Git 探针、受控命令执行、HTTP/Search、计算器/时间/天气，以及宿主端专用 `sys_inspect` / `clipboard` / `open_target`。
+- **标准插件库（`tool/builtin/`）**：文件沙箱（含 `UndoLast` 撤销栈）、`grep_search` / `find_files`、Git 探针、受控命令执行、HTTP/Search、计算器/时间/天气，以及宿主端专用 `sys_inspect` / `clipboard` / `open_target`。
 
 ---
 
 ## 2. 三层架构与依赖铁律
 
 ```text
-上层应用层 (main.go CLI | cmd/web | cmd/desktop)
+上层应用层 (cmd/cli | cmd/web | cmd/desktop | cmd/eval)
         │  单向调用
         ▼
-中间桥接层 (bootstrap/ 装配 | server/ REST+SSE | ui/ embed.FS 同源前端)
+中间桥接层 (internal/bootstrap/ | internal/server/ | internal/ui/ | internal/cli/)
         │  单向调用
         ▼
-底层 Core 层 (agent/ | tool/ | plugins/ | platform/)
+底层 Core 层 (agent/ | tool/ | tool/builtin/ | internal/platform/)
 ```
 
-- **单向依赖**：Core 层严禁导入 `bootstrap`、`server`、`ui`、`cmd`。
+- **单向依赖**：Core 层严禁导入 `internal/bootstrap`、`internal/server`、`internal/ui`、`internal/cli`、`cmd`。
 - **端侧零耦合**：Core 只提供纯 Go API、结构化返回值与 `EventBus`/Hooks；斜杠命令解析（CLI）与 HTTP/SSE 协议转换（`server`）均归属端侧或桥接层。
 - 详细架构规范与开发守则见 [AGENT.md](AGENT.md)。
 
@@ -92,7 +92,7 @@ PORT=8080                # Web 服务端口
 ### 3.2 启动三端
 ```bash
 # 1. CLI 终端交互模式（或 -p "单次提问"）
-go run .
+go run ./cmd/cli
 
 # 2. Web 服务（工作区沙箱隔离，禁用通用 Shell）
 go run ./cmd/web

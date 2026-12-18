@@ -14,7 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"agent/platform"
+	"agent/internal/platform"
 	"agent/tool"
 )
 

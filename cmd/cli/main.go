@@ -9,8 +9,8 @@ import (
 	"os/signal"
 	"syscall"
 
-	"agent/bootstrap"
-	"agent/cmd/cli/bridge"
+	"agent/internal/bootstrap"
+	"agent/internal/cli"
 )
 
 // version is injected by the build script (buildCommand below sets it).
@@ -83,7 +83,7 @@ func main() {
 	}
 
 	// 桥接层：把 Core Agent 暴露为 CLI 可调用的命令与事件订阅。
-	b := bridge.New(ag, version)
+	b := cli.New(ag, version)
 	b.Plain = *plain
 	b.NonInteractive = *prompt != ""
 	b.MountInteractiveHooks()

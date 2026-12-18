@@ -18,14 +18,14 @@ import (
 	"time"
 
 	agent2 "agent/agent"
-	"agent/plugins"
+	"agent/tool/builtin"
 )
 
 func TestServerRoutesAndStaticAssets(t *testing.T) {
 	ag := agent2.NewAgent()
 	ag.Model = "test-model"
 	_ = ag.EnableMemorySupport(t.TempDir())
-	_ = ag.Register(&plugins.Time{})
+	_ = ag.Register(&builtin.Time{})
 
 	srv := New(ag, "web")
 	h := srv.Handler()

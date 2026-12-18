@@ -1,7 +1,7 @@
 package agent
 
 import (
-	"agent/platform"
+	"agent/internal/platform"
 	"context"
 	"encoding/json"
 	"fmt"

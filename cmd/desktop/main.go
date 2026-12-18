@@ -10,8 +10,8 @@ import (
 	"os"
 	"time"
 
-	"agent/bootstrap"
-	"agent/server"
+	"agent/internal/bootstrap"
+	"agent/internal/server"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"

@@ -21,8 +21,8 @@ import (
 	"time"
 
 	agent2 "agent/agent"
-	"agent/plugins"
-	"agent/ui"
+	"agent/tool/builtin"
+	"agent/internal/ui"
 )
 
 type confirmDecision struct {
@@ -97,7 +97,7 @@ type Server struct {
 	agent         *agent2.Agent
 	mode          string
 	workDir       string
-	sandbox       *plugins.FileSandbox
+	sandbox       *builtin.FileSandbox
 	confirmMu     sync.Mutex
 	confirms      map[string]confirmEntry
 	confirmID     atomic.Uint64
@@ -126,7 +126,7 @@ func New(ag *agent2.Agent, mode string) *Server {
 		agent:         ag,
 		mode:          mode,
 		workDir:       wd,
-		sandbox:       plugins.NewFileSandbox(wd),
+		sandbox:       builtin.NewFileSandbox(wd),
 		confirms:      make(map[string]confirmEntry),
 		planApprovals: make(map[string]chan planDecision),
 		askUsers:      make(map[string]chan agent2.AskUserResponse),

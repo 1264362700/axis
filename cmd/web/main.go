@@ -6,8 +6,8 @@ import (
 	"net/http"
 	"os"
 
-	"agent/bootstrap"
-	"agent/server"
+	"agent/internal/bootstrap"
+	"agent/internal/server"
 )
 
 func main() {
