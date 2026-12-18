@@ -16,8 +16,12 @@
     models: [],
     currentModel: '',
     permissionMode: 'ask',
+    fastL1Granted: false,
+    confirmTier: '',
+    confirmReason: '',
     riskyTools: [],
     sessionAllowed: [],
+    projects: [],
     workspaceFiles: [],
     workdir: '',
     currentPreviewPath: '',
@@ -30,6 +34,7 @@
   const SLASH_COMMANDS = [
     { name: '/plan', desc: '切换为只读规划模式 (Read-Only)', action: () => setPermissionMode('readonly') },
     { name: '/ask', desc: '切换为人工审批模式 (Ask)', action: () => setPermissionMode('ask') },
+    { name: '/fast', desc: '切换为快速审查模式 (Fast)：首次确认后自动放行非高危', action: () => setPermissionMode('fast') },
     { name: '/auto', desc: '切换为自动放行模式 (Auto)', action: () => setPermissionMode('auto') },
     { name: '/review', desc: '审查当前 Git 变更与潜在风险', prompt: '请先调用 run_command 执行 git diff 或查看变更文件，然后对当前改动做严格的代码审查。' },
     { name: '/test', desc: '运行全量 go test ./... 并分析结果', prompt: '请运行 go test ./... 并汇报测试结果，如有失败请定位原因。' },
@@ -706,12 +711,16 @@
   $('btnToggleRight').addEventListener('click', () => $('rightWorkbench').classList.toggle('collapsed'));
   $('btnCloseRight').addEventListener('click', () => $('rightWorkbench').classList.add('collapsed'));
   $('btnActTools').addEventListener('click', () => openWorkbenchTab('tools'));
+  const sideModels = $('btnSideModels'); if (sideModels) sideModels.addEventListener('click', () => openWorkbenchTab('models'));
+  const sidePerms = $('btnSidePerms'); if (sidePerms) sidePerms.addEventListener('click', () => openWorkbenchTab('permissions'));
+  const sideSettings = $('btnSideSettings'); if (sideSettings) sideSettings.addEventListener('click', () => openWorkbenchTab('settings'));
 
   function openWorkbenchTab(tabName) {
     $('rightWorkbench').classList.remove('collapsed');
     document.querySelectorAll('.wb-tab').forEach((t) => t.classList.toggle('active', t.getAttribute('data-wb') === tabName));
     document.querySelectorAll('.wb-pane').forEach((p) => p.classList.toggle('active', p.id === `wb-${tabName}`));
     if (tabName === 'tools') loadTools();
+    if (tabName === 'models') Models.load();
     if (tabName === 'permissions') renderPermissionsPane();
     if (tabName === 'metrics') refreshMetrics();
     if (tabName === 'config') { loadRagDir(); loadPrompt(); }
@@ -937,25 +946,50 @@
   const PERM_META = {
     readonly: { label: '只读模式', icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>' },
     ask: { label: '审批模式', icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>' },
+    fast: { label: '快速模式', icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polygon points="12.8 8.5 9.6 13.2 12 13.2 11.2 17.2 14.4 12.2 12 12.2 12.8 8.5"/></svg>' },
     auto: { label: '自动模式', icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>' },
+  };
+
+  const RISK_TIER_META = {
+    L0_SAFE: { label: '安全操作', cls: 'tier-safe' },
+    L1_ELEVATED: { label: '可控风险', cls: 'tier-l1' },
+    L2_CRITICAL: { label: '极高危操作', cls: 'tier-l2' },
+    L3_FORBIDDEN: { label: '禁止操作', cls: 'tier-l3' },
   };
 
   function renderPermissionUI() {
     document.querySelectorAll('.perm-item').forEach((b) => b.classList.toggle('active', b.getAttribute('data-perm') === state.permissionMode));
     document.querySelectorAll('#drawerPermCards .perm-card').forEach((c) => c.classList.toggle('active', c.getAttribute('data-perm') === state.permissionMode));
-    const names = { readonly: '只读', ask: '审批', auto: '自动' };
+    const names = { readonly: '只读', ask: '审批', fast: '快速', auto: '自动' };
     $('sbPerm').textContent = `权限: ${names[state.permissionMode] || state.permissionMode}`;
     const meta = PERM_META[state.permissionMode] || PERM_META.ask;
     const picker = $('permSwitch');
     if (picker) picker.dataset.mode = state.permissionMode;
     if ($('permTriggerIcon')) $('permTriggerIcon').innerHTML = meta.icon;
     if ($('permTriggerLabel')) $('permTriggerLabel').textContent = meta.label;
+    const badge = $('fastGrantBadge');
+    if (badge) {
+      badge.textContent = state.fastL1Granted ? '已放行' : '未放行';
+      badge.classList.toggle('ok', !!state.fastL1Granted);
+    }
+    const grantBtn = $('btnGrantFast');
+    if (grantBtn) {
+      grantBtn.disabled = !!state.fastL1Granted;
+      grantBtn.textContent = state.fastL1Granted ? '本会话已放行全部非高危' : '一键放行全部非高危';
+    }
+    const grantText = $('fastGrantText');
+    if (grantText) {
+      grantText.textContent = state.fastL1Granted
+        ? '本会话全部 L1 非高危操作已自动放行；极高危 L2 仍强制逐次审批，禁止类 L3 继续拦截。'
+        : '放行本会话全部 L1 非高危操作，无需逐次确认；极高危 L2 仍强制逐次审批，禁止类 L3 继续拦截。';
+    }
   }
 
   function renderPermissionsPane() {
     renderPermissionUI();
+    const label = (n) => (n === '*:L1_ELEVATED' ? '全部非高危操作 (L1)' : n);
     $('allowlistBox').innerHTML = state.sessionAllowed.length
-      ? state.sessionAllowed.map((n) => `<span class="tag-chip">${escapeHtml(n)}</span>`).join('')
+      ? state.sessionAllowed.map((n) => `<span class="tag-chip">${escapeHtml(label(n))}</span>`).join('')
       : '<span class="pane-sub">暂无免审批工具</span>';
     $('riskyToolsBox').innerHTML = state.riskyTools.map((n) => `<span class="tag-chip">${escapeHtml(n)}</span>`).join('');
   }
@@ -965,6 +999,7 @@
       const res = await apiJSON('/api/permissions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode }) });
       state.permissionMode = res.mode;
       state.sessionAllowed = res.session_allowed || [];
+      if (typeof res.fast_l1_granted === 'boolean') state.fastL1Granted = res.fast_l1_granted;
       renderPermissionsPane();
       toast(`权限模式已切换为：${mode}`, 'success');
     } catch (e) { toast('切换权限失败: ' + e.message, 'error'); }
@@ -979,10 +1014,24 @@
     try {
       const res = await apiJSON('/api/permissions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ clear_session_allowed: true }) });
       state.sessionAllowed = res.session_allowed || [];
+      if (typeof res.fast_l1_granted === 'boolean') state.fastL1Granted = res.fast_l1_granted;
       renderPermissionsPane();
       toast('已重置白名单', 'success');
     } catch {}
   });
+  // 权限：一键放行全部非高危（会话级）
+  async function grantFastL1() {
+    try {
+      const res = await apiJSON('/api/permissions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ grant_fast_l1: true }) });
+      state.sessionAllowed = res.session_allowed || [];
+      state.fastL1Granted = !!res.fast_l1_granted;
+      renderPermissionUI();
+      if ($('wb-permissions').classList.contains('active')) renderPermissionsPane();
+      toast(state.fastL1Granted ? '已放行本会话全部非高危操作' : '当前核心未提供快速放行能力', state.fastL1Granted ? 'success' : 'info');
+    } catch (e) { toast('放行失败: ' + e.message, 'error'); }
+  }
+  const grantFastBtn = $('btnGrantFast');
+  if (grantFastBtn) grantFastBtn.addEventListener('click', () => grantFastL1());
 
   function renderModelList() {
     $('modelName').textContent = state.currentModel || '未配置模型';
@@ -1005,6 +1054,7 @@
       const data = await apiJSON('/api/models', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: m }) });
       state.currentModel = data.current; state.models = data.models || [];
       renderModelList();
+      if ($('sideModelName')) $('sideModelName').textContent = state.currentModel || '未配置';
       $('modelPopover').hidden = true;
       toast(`已切换模型：${data.current}`, 'success');
     } catch (e) { toast('切换模型失败: ' + e.message, 'error'); }
@@ -1017,17 +1067,98 @@
     if (e.key === 'Enter') { e.preventDefault(); switchModel($('customModelInput').value); $('customModelInput').value = ''; }
   });
 
+  // 模型配置面板：查看端点、添加自定义模型（名称 / Base URL / API Key）、切换与移除
+  const Models = {
+    data: { current: '', models: [], endpoints: [] },
+    apply(data) {
+      this.data = { current: data.current || '', models: data.models || [], endpoints: data.endpoints || [] };
+      state.currentModel = this.data.current;
+      state.models = this.data.models;
+      renderModelList();
+      if ($('sideModelName')) $('sideModelName').textContent = state.currentModel || '未配置';
+    },
+    async load() {
+      try {
+        const data = await apiJSON('/api/models');
+        this.apply(data);
+      } catch (e) { toast('读取模型配置失败: ' + e.message, 'error'); }
+      this.render();
+    },
+    render() {
+      const el = $('wb-models'); if (!el) return;
+      const { current, models, endpoints } = this.data;
+      const epMap = new Map((endpoints || []).map((e) => [e.model, e]));
+      const list = models.map((m) => {
+        const ep = epMap.get(m) || {};
+        const isCur = m === current;
+        const base = ep.base_url || '默认端点';
+        return `<div class="model-card ${isCur ? 'active' : ''}">
+          <div class="model-card-head">
+            <span class="model-card-name">${escapeHtml(m)}</span>
+            <span class="model-badges">${isCur ? '<span class="model-badge ok">当前使用</span>' : ''}${ep.custom ? '<span class="model-badge">自定义</span>' : ''}${ep.has_api_key ? '<span class="model-badge">独立密钥</span>' : ''}</span>
+          </div>
+          <div class="model-card-url" title="${escapeHtml(base)}">${escapeHtml(base)}</div>
+          ${isCur ? '' : `<div class="model-card-actions">
+            <button class="ghost-btn mini" data-model-use="${escapeHtml(m)}" type="button">设为当前</button>
+            <button class="danger-btn mini" data-model-rm="${escapeHtml(m)}" type="button">移除</button>
+          </div>`}
+        </div>`;
+      }).join('') || '<div class="pane-sub">暂无可用模型</div>';
+      el.innerHTML = `
+        <div class="pane-toolbar"><div><div class="section-title">模型配置</div>
+          <div class="pane-sub">当前模型：<code>${escapeHtml(current || '未配置')}</code> · 自定义端点仅保存在当前运行进程</div></div>
+          <button class="ghost-btn" id="btnModelsRefresh" type="button">刷新</button></div>
+        <div class="model-cards">${list}</div>
+        <div class="model-add">
+          <div class="section-title">添加模型</div>
+          <input type="text" id="modelAddName" placeholder="模型名称，如 deepseek-chat" autocomplete="off" spellcheck="false">
+          <input type="text" id="modelAddBase" placeholder="接口地址 Base URL（可选，如 https://api.example.com/v1）" autocomplete="off" spellcheck="false">
+          <input type="password" id="modelAddKey" placeholder="API Key（可选，仅内存保存）" autocomplete="off">
+          <div class="model-add-foot">
+            <span class="pane-sub">不填地址与密钥时复用当前默认端点。</span>
+            <button class="primary-btn" id="btnAddModel" type="button">添加模型</button>
+          </div>
+        </div>`;
+      el.onclick = async (e) => {
+        if (e.target.id === 'btnModelsRefresh') { this.load(); return; }
+        if (e.target.id === 'btnAddModel') { await this.add(); return; }
+        const useBtn = e.target.closest('[data-model-use]');
+        if (useBtn) { await switchModel(useBtn.dataset.modelUse); await this.load(); return; }
+        const rmBtn = e.target.closest('[data-model-rm]');
+        if (rmBtn) {
+          try {
+            const data = await apiJSON('/api/models/remove', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: rmBtn.dataset.modelRm }) });
+            this.apply(data); this.render(); toast('已移除模型：' + rmBtn.dataset.modelRm, 'success');
+          } catch (err) { toast('移除失败: ' + err.message, 'error'); }
+        }
+      };
+      const nameInput = $('modelAddName');
+      if (nameInput) nameInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); this.add(); } });
+    },
+    async add() {
+      const model = (($('modelAddName') && $('modelAddName').value) || '').trim();
+      const base = (($('modelAddBase') && $('modelAddBase').value) || '').trim();
+      const key = (($('modelAddKey') && $('modelAddKey').value) || '').trim();
+      if (!model) { toast('请输入模型名称', 'info'); return; }
+      try {
+        const data = await apiJSON('/api/models/add', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model, base_url: base, api_key: key }) });
+        this.apply(data); this.render();
+        toast(`已添加模型：${model}（点击「设为当前」启用）`, 'success');
+      } catch (err) { toast('添加失败: ' + err.message, 'error'); }
+    },
+  };
+
   async function loadMeta() {
     try {
       const meta = await apiJSON('/api/meta');
       Platform.init(meta.mode || 'web');
       $('sbWorkdir').textContent = meta.workdir || 'workspace';
       state.workdir = meta.workdir || '';
-      $('wsPath').textContent = meta.workdir || '—';
-      $('wsPath').title = meta.workdir || '';
       state.currentModel = meta.model || '';
       state.models = meta.models || [];
+      if ($('sideModelName')) $('sideModelName').textContent = state.currentModel || '未配置';
       state.permissionMode = meta.permission_mode || 'ask';
+      state.fastL1Granted = !!meta.fast_l1_granted;
       state.riskyTools = meta.risky_tools || [];
       state.sessionAllowed = meta.session_allowed || [];
       renderModelList(); renderPermissionUI();
@@ -1203,18 +1334,69 @@
   });
 
   // Confirm Bar & Queue
-  async function submitConfirm(approved, alwaysAllow = false) {
+  // 根据 confirm 事件里的风控 tier / reason 刷新审批条：
+  // - L2 极高危：隐藏「始终允许」与快速放行，强制逐次确认
+  // - 快速模式下的 L1：展示「允许并放行全部非高危」主按钮
+  function updateConfirmBar(payload) {
+    const tier = payload.tier || '';
+    const meta = RISK_TIER_META[tier] || null;
+    const isL2 = tier === 'L2_CRITICAL';
+    const isFast = state.permissionMode === 'fast';
+    state.confirmTier = tier;
+    state.confirmReason = payload.reason || '';
+    const tierEl = $('confirmTier');
+    if (tierEl) {
+      if (meta) { tierEl.hidden = false; tierEl.textContent = meta.label; tierEl.className = `confirm-tier ${meta.cls}`; }
+      else { tierEl.hidden = true; }
+    }
+    const reasonEl = $('confirmReason');
+    if (reasonEl) {
+      const r = String(payload.reason || '').trim();
+      reasonEl.hidden = !r;
+      reasonEl.textContent = r ? `风控判定：${r}` : '';
+    }
+    const hint = $('confirmHint');
+    if (hint) {
+      if (isL2) hint.textContent = '极高危操作 · 必须逐次确认（快速 / 自动模式不适用）';
+      else if (isFast) hint.textContent = state.fastL1Granted ? '快速模式已放行非高危' : '快速模式：确认后本会话非高危操作自动放行';
+      else hint.textContent = '确认后执行';
+    }
+    const fastBtn = $('btnApproveFast');
+    if (fastBtn) {
+      fastBtn.hidden = !(isFast && !isL2 && !state.fastL1Granted);
+      fastBtn.title = '允许本次，并放行本会话全部 L1 非高危操作（L2 极高危仍需逐次确认）';
+    }
+    const alwaysBtn = $('btnApproveAlways');
+    if (alwaysBtn) {
+      alwaysBtn.hidden = isL2;
+      alwaysBtn.title = isL2 ? '极高危操作不可加入会话白名单' : '本会话内始终允许该工具';
+    }
+    $('confirmBar').classList.toggle('l2', isL2);
+  }
+
+  async function submitConfirm(approved, alwaysAllow = false, fastAllow = false) {
     const confirmId = state.pendingConfirmId; if (!confirmId) return;
     const reason = $('confirmDenyReason').value.trim();
     $('confirmBar').hidden = true; state.pendingConfirmId = null;
     try {
-      const res = await apiJSON('/api/confirm', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ confirm_id: confirmId, approved, reason, always_allow: alwaysAllow }) });
+      const res = await apiJSON('/api/confirm', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirm_id: confirmId, approved, reason, always_allow: alwaysAllow, fast_allow: fastAllow }),
+      });
       if (res.session_allowed) state.sessionAllowed = res.session_allowed;
-      TaskCenter.recordApproval(confirmId, approved, alwaysAllow, reason);
+      if (typeof res.fast_l1_granted === 'boolean') {
+        state.fastL1Granted = res.fast_l1_granted;
+        if (res.fast_l1_applied) toast('已放行本会话全部非高危操作', 'success');
+      }
+      renderPermissionUI();
+      if ($('wb-permissions').classList.contains('active')) renderPermissionsPane();
+      TaskCenter.recordApproval(confirmId, approved, alwaysAllow || fastAllow, reason);
     } catch {}
   }
   $('btnApproveOnce').addEventListener('click', () => submitConfirm(true, false));
   $('btnApproveAlways').addEventListener('click', () => submitConfirm(true, true));
+  const approveFastBtn = $('btnApproveFast');
+  if (approveFastBtn) approveFastBtn.addEventListener('click', () => submitConfirm(true, false, true));
   $('btnDenyTool').addEventListener('click', () => submitConfirm(false, false));
 
   function updateQueueUI(count) {
@@ -1229,7 +1411,7 @@
   function setBusy(busy) {
     state.busy = busy;
     $('btnStop').hidden = !busy;
-    if (!busy) { $('confirmBar').hidden = true; updateQueueUI(0); }
+    if (!busy) { $('confirmBar').hidden = true; state.pendingConfirmId = null; state.confirmTier = ''; state.confirmReason = ''; updateQueueUI(0); }
   }
   $('btnStop').addEventListener('click', () => { if (state.abortCtrl) state.abortCtrl.abort(); });
 
@@ -1286,9 +1468,13 @@
             break;
           case 'confirm':
             state.pendingConfirmId = payload.confirm_id;
+            if (payload.permission_mode) state.permissionMode = payload.permission_mode;
+            if (typeof payload.fast_l1_granted === 'boolean') state.fastL1Granted = payload.fast_l1_granted;
             $('confirmToolName').textContent = payload.name || '';
             $('confirmToolArgs').textContent = formatMaybeJSON(payload.arguments || '{}');
             $('confirmDenyReason').value = '';
+            renderPermissionUI();
+            updateConfirmBar(payload);
             $('confirmBar').hidden = false;
             break;
           case 'metrics': updateMetricsBadge(payload); break;
@@ -1398,7 +1584,6 @@
       if (closeBtn) closeBtn.title = this.has('native-window') ? '最小化到系统托盘' : '关闭';
       $('modeBadge').textContent = app ? 'DESKTOP' : 'WEB';
       $('sbHost').textContent = app ? '本地宿主' : '沙箱模式';
-      $('wsPath').textContent = $('sbWorkdir').textContent || '—';
       document.querySelectorAll('[data-cap]').forEach((el) => {
         const need = (el.dataset.cap || '').split(/\s+/).filter(Boolean);
         const on = need.every((k) => this.has(k));
@@ -1477,8 +1662,8 @@
         await this.call('window.maximize');
         setTimeout(() => this.syncWindowState(), 60);
       });
-      const ws = $('btnSwitchWorkspace');
-      if (ws) ws.addEventListener('click', () => WorkspacePicker.open());
+      const addProj = $('btnAddProject');
+      if (addProj) addProj.addEventListener('click', () => WorkspacePicker.open());
     },
     async call(action, args) {
       if (!this.available) {
@@ -1515,7 +1700,7 @@
         });
         if (!res.ok) { toast('切换工作区失败：' + (res.error || '未知错误'), 'error'); return false; }
         await loadMeta();
-        loadFileTree(); loadChanges(); loadWorkspaceFiles();
+        loadFileTree(); loadChanges(); loadWorkspaceFiles(); Projects.load();
         toast('工作区已切换：' + res.path, 'success');
         return true;
       } catch (e) {
@@ -1579,18 +1764,136 @@
         if (await this.apply(this.current)) closeModal('workspaceModal');
       });
       $('workspaceModal').addEventListener('click', (e) => { if (e.target.id === 'workspaceModal') closeModal('workspaceModal'); });
-      // 桌面端专属：工作区「⋯」菜单（文件管理器 / 终端）
-      const moreBtn = $('btnWorkspaceMore'), wsMenu = $('wsMenu');
-      if (moreBtn && wsMenu) {
-        moreBtn.addEventListener('click', (e) => { e.stopPropagation(); wsMenu.hidden = !wsMenu.hidden; });
-        wsMenu.addEventListener('click', (e) => {
-          const item = e.target.closest('[data-ws-action]');
-          if (!item) return;
-          wsMenu.hidden = true;
-          runWorkspaceAction(item.dataset.wsAction);
-        });
-        document.addEventListener('click', () => { wsMenu.hidden = true; });
+    },
+  };
+
+  // 侧栏「项目」列表：最近工作区（支持切换 / 在该项目新建对话 / 文件管理器 / 终端 / 移除）
+  const Projects = {
+    list: [],
+    samePath(a, b) {
+      const norm = (p) => String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+      return norm(a) === norm(b);
+    },
+    nameOf(path) {
+      const parts = String(path || '').replace(/\\/g, '/').split('/').filter(Boolean);
+      return parts.length ? parts[parts.length - 1] : path;
+    },
+    async load() {
+      try {
+        const data = await apiJSON('/api/workspace/projects');
+        this.list = data.projects || [];
+        if (data.current) state.workdir = data.current;
+        this.render();
+      } catch {}
+    },
+    render() {
+      const list = $('projectList'); if (!list) return;
+      if (!this.list.length) {
+        list.innerHTML = '<div class="proj-empty">暂无项目<br><span>点击右上角 + 添加工作区目录</span></div>';
+        return;
       }
+      list.innerHTML = '';
+      this.list.forEach((p) => {
+        const active = this.samePath(p.path, state.workdir);
+        const row = document.createElement('div');
+        row.className = 'project-item' + (active ? ' active' : '');
+        row.title = p.path;
+        row.innerHTML = `
+          <svg class="project-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          <span class="project-name">${escapeHtml(p.name || this.nameOf(p.path))}</span>
+          <span class="project-actions">
+            <button class="proj-act" type="button" data-proj-act="more" title="更多操作" aria-label="更多操作">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>
+            </button>
+            <button class="proj-act" type="button" data-proj-act="new" title="在该项目新建对话" aria-label="在该项目新建对话">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
+            </button>
+          </span>`;
+        row.addEventListener('click', (e) => {
+          const actBtn = e.target.closest('[data-proj-act]');
+          if (actBtn) {
+            e.stopPropagation();
+            if (actBtn.dataset.projAct === 'more') this.openMenu(actBtn, p);
+            else this.newConversationIn(p.path);
+            return;
+          }
+          if (!active) this.switchTo(p.path);
+        });
+        list.appendChild(row);
+      });
+    },
+    async switchTo(path) {
+      if (!path) return;
+      if (this.samePath(path, state.workdir)) { toast('已经在该项目中', 'info'); return; }
+      await WorkspacePicker.apply(path);
+    },
+    async newConversationIn(path) {
+      if (state.busy) { toast('当前有任务在执行中，完成后再试', 'info'); return; }
+      if (!this.samePath(path, state.workdir)) {
+        const ok = await WorkspacePicker.apply(path);
+        if (!ok) return;
+      }
+      triggerNewSessionModal();
+    },
+    closeMenu() { const m = $('projectMenu'); if (m) { m.classList.remove('open'); m.style.display = 'none'; } },
+    openMenu(btn, proj) {
+      const menu = $('projectMenu'); if (!menu) return;
+      const active = this.samePath(proj.path, state.workdir);
+      const canShell = Platform.has('desktop-shell');
+      const items = [];
+      if (!active) items.push({ act: 'switch', icon: 'folder', label: '切换到此项目' });
+      items.push({ act: 'new', icon: 'plus', label: '新建对话' });
+      if (canShell) {
+        items.push({ act: 'reveal', icon: 'folder', label: '在文件管理器中显示' });
+        items.push({ act: 'terminal', icon: 'terminal', label: '在终端中打开' });
+      }
+      if (!active) items.push({ act: 'remove', icon: 'trash', label: '从列表移除', danger: true });
+      const icons = {
+        folder: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>',
+        plus: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>',
+        terminal: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>',
+        trash: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>',
+      };
+      menu.innerHTML = items.map((it) => `<button class="ws-menu-item ${it.danger ? 'danger' : ''}" type="button" data-proj-menu="${it.act}">${icons[it.icon]}<span>${it.label}</span></button>`).join('');
+      menu.classList.add('open');
+      menu.style.display = 'flex';
+      const r = btn.getBoundingClientRect();
+      const mw = 190;
+      const left = Math.min(window.innerWidth - mw - 8, Math.max(8, r.right - mw));
+      let top = r.bottom + 4;
+      if (top + menu.offsetHeight > window.innerHeight - 8) top = Math.max(8, r.top - menu.offsetHeight - 4);
+      menu.style.left = left + 'px';
+      menu.style.top = top + 'px';
+      menu.onclick = async (e) => {
+        const item = e.target.closest('[data-proj-menu]'); if (!item) return;
+        const act = item.dataset.projMenu;
+        this.closeMenu();
+        if (act === 'switch') await this.switchTo(proj.path);
+        else if (act === 'new') await this.newConversationIn(proj.path);
+        else if (act === 'reveal' || act === 'terminal') {
+          const res = await HostBridge.call(act === 'terminal' ? 'shell.openTerminal' : 'shell.reveal', { path: proj.path });
+          if (res && res.ok) toast(act === 'terminal' ? '已在终端中打开项目' : '已在文件管理器中显示项目', 'success');
+        } else if (act === 'remove') {
+          try {
+            const data = await apiJSON('/api/workspace/remove', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: proj.path }) });
+            if (!data.ok) { toast(data.error || '移除失败', 'error'); return; }
+            this.list = data.projects || [];
+            this.render();
+            toast('已从项目列表移除', 'success');
+          } catch (err) { toast('移除失败: ' + err.message, 'error'); }
+        }
+      };
+    },
+    bind() {
+      const refresh = $('btnRefreshProjects');
+      if (refresh) refresh.addEventListener('click', () => this.load());
+      document.addEventListener('click', (e) => {
+        const menu = $('projectMenu');
+        if (menu && menu.classList.contains('open') && !e.target.closest('#projectMenu') && !e.target.closest('[data-proj-act="more"]')) this.closeMenu();
+      });
+      window.addEventListener('resize', () => this.closeMenu());
+      const list = $('projectList');
+      if (list) list.addEventListener('scroll', () => this.closeMenu());
     },
   };
 
@@ -1621,9 +1924,11 @@
         { name: '切换深 / 浅主题', hint: '外观', run: () => applyTheme(state.theme === 'dark' ? 'light' : 'dark') },
         { name: '权限：只读', hint: 'Read-Only', run: () => setPermissionMode('readonly') },
         { name: '权限：人工审批', hint: 'Ask', run: () => setPermissionMode('ask') },
+        { name: '权限：快速模式', hint: 'Fast', run: () => setPermissionMode('fast') },
         { name: '权限：自动放行', hint: 'Auto', run: () => setPermissionMode('auto') },
-        view('sessions', '会话列表'), view('explorer', '资源管理器'), view('changes', '源码变更'),
-        wb('preview', '代码 / Diff'), wb('tools', '工具'), wb('permissions', '权限'),
+        { name: '权限：一键放行全部非高危', hint: 'Fast Allow', run: () => grantFastL1() },
+        view('sessions', '项目与对话'), view('explorer', '资源管理器'), view('changes', '源码变更'),
+        wb('preview', '代码 / Diff'), wb('tools', '工具'), wb('models', '模型配置'), wb('permissions', '权限'),
         wb('metrics', '指标'), wb('config', '知识库与提示词'), wb('extensions', '扩展'),
         wb('tasks', '任务中心'), wb('settings', '设置'),
         { name: '刷新文件树', hint: 'Explorer', run: () => loadFileTree() },
@@ -1797,7 +2102,7 @@
           <div class="settings-row"><span>减少动效</span><button class="switch ${cfg.reduceMotion ? 'on' : ''}" data-set="reduceMotion" data-val="${cfg.reduceMotion ? '0' : '1'}" type="button"><span></span></button></div>
         </div>
         <div class="settings-group"><div class="section-title">执行</div>
-          <div class="settings-row"><span>默认权限模式</span><div class="seg">${seg('defaultPerm', 'readonly', '只读')}${seg('defaultPerm', 'ask', '询问')}${seg('defaultPerm', 'auto', '自动')}</div></div>
+          <div class="settings-row"><span>默认权限模式</span><div class="seg">${seg('defaultPerm', 'readonly', '只读')}${seg('defaultPerm', 'ask', '审批')}${seg('defaultPerm', 'fast', '快速')}${seg('defaultPerm', 'auto', '自动')}</div></div>
         </div>
         <div class="settings-group"><div class="section-title">快捷键</div>
           <div class="kbd-table"><div><span>命令面板</span><span class="kbd">Ctrl+Shift+P</span></div>
@@ -1873,8 +2178,9 @@
   DragDrop.bind();
   HostBridge.bind();
   WorkspacePicker.bind();
+  Projects.bind();
   SessionTabs.render();
-  Promise.all([loadMeta(), loadTools(), loadSessions(), loadWorkspaceFiles(), loadChanges()]).then(async () => {
+  Promise.all([loadMeta(), loadTools(), loadSessions(), Projects.load(), loadWorkspaceFiles(), loadChanges()]).then(async () => {
     // 元数据已确定 mode，此时探测原生桥；成功则重算能力表点亮 App 专属入口。
     await HostBridge.probe();
     if (state.currentSessionId) loadSessionMessages(state.currentSessionId);

@@ -55,6 +55,7 @@ func (s *Server) WithHost(h Host) http.Handler {
 	}
 	// server.New 默认把工作区记为进程 cwd；若 bootstrap 选项已指定其他目录，先对齐。
 	s.syncWorkDirFromAgent()
+	s.initWorkspaceProjects()
 	next := s.Handler()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -71,8 +72,14 @@ func (s *Server) WithHost(h Host) http.Handler {
 		case "/api/workspace/browse":
 			s.serveWorkspaceBrowse(w, r)
 			return
+		case "/api/workspace/projects":
+			s.serveWorkspaceProjects(w, r)
+			return
 		case "/api/workspace/change":
 			s.serveWorkspaceChange(w, r, h)
+			return
+		case "/api/workspace/remove":
+			s.serveWorkspaceRemove(w, r)
 			return
 		default:
 			next.ServeHTTP(w, r)
@@ -272,8 +279,185 @@ func (s *Server) serveWorkspaceChange(w http.ResponseWriter, r *http.Request, h 
 	// 同步本层视图：/api/meta 的 workdir 与 /api/fs/* 的沙箱根目录
 	s.workDir = abs
 	s.sandbox.WorkDir = abs
+	s.rememberWorkspace(abs)
 	if l, ok := h.(WorkspaceChangeListener); ok {
 		l.OnWorkspaceChange(abs)
 	}
 	writeNativeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": abs})
+}
+
+// ---------------------------------------------------------------------------
+// 最近项目（工作区）列表：侧栏「项目」分区用，Web / Desktop 共用。
+// 持久化到用户配置目录 axis/projects.json；当前工作区始终排在首位。
+// ---------------------------------------------------------------------------
+
+type wsProject struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+}
+
+func workspaceProjectsFile() string {
+	dir, err := os.UserConfigDir()
+	if err != nil || dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "axis", "projects.json")
+}
+
+func (s *Server) initWorkspaceProjects() {
+	s.wsMu.Lock()
+	defer s.wsMu.Unlock()
+	if s.wsLoaded {
+		return
+	}
+	s.wsLoaded = true
+	var stored []string
+	if file := workspaceProjectsFile(); file != "" {
+		if raw, err := os.ReadFile(file); err == nil {
+			var f struct {
+				Projects []string `json:"projects"`
+			}
+			if json.Unmarshal(raw, &f) == nil {
+				stored = f.Projects
+			}
+		}
+	}
+	clean := make([]string, 0, len(stored)+1)
+	seen := make(map[string]bool, len(stored)+1)
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		p = filepath.Clean(p)
+		key := strings.ToLower(p)
+		if seen[key] {
+			return
+		}
+		if info, err := os.Stat(p); err != nil || !info.IsDir() {
+			return
+		}
+		seen[key] = true
+		clean = append(clean, p)
+	}
+	add(s.workDir)
+	for _, p := range stored {
+		add(p)
+	}
+	s.wsProjects = clean
+	if len(clean) != len(stored) {
+		s.saveWorkspaceProjectsLocked()
+	}
+}
+
+func (s *Server) saveWorkspaceProjectsLocked() {
+	file := workspaceProjectsFile()
+	if file == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		return
+	}
+	raw, err := json.MarshalIndent(map[string]any{"projects": s.wsProjects}, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(file, raw, 0o644)
+}
+
+// rememberWorkspace 把刚切换到的目录置顶到最近项目列表（最多保留 15 个）。
+func (s *Server) rememberWorkspace(abs string) {
+	abs = filepath.Clean(strings.TrimSpace(abs))
+	if abs == "" {
+		return
+	}
+	s.wsMu.Lock()
+	defer s.wsMu.Unlock()
+	if !s.wsLoaded {
+		s.wsLoaded = true
+	}
+	next := []string{abs}
+	seen := map[string]bool{strings.ToLower(abs): true}
+	for _, p := range s.wsProjects {
+		key := strings.ToLower(p)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		next = append(next, p)
+	}
+	if len(next) > 15 {
+		next = next[:15]
+	}
+	s.wsProjects = next
+	s.saveWorkspaceProjectsLocked()
+}
+
+func (s *Server) workspaceProjectList() []wsProject {
+	s.wsMu.Lock()
+	defer s.wsMu.Unlock()
+	out := make([]wsProject, 0, len(s.wsProjects))
+	for _, p := range s.wsProjects {
+		name := filepath.Base(p)
+		if name == "." || name == string(filepath.Separator) || name == "" {
+			name = p
+		}
+		out = append(out, wsProject{Name: name, Path: p})
+	}
+	return out
+}
+
+func (s *Server) serveWorkspaceProjects(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeNativeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "GET required"})
+		return
+	}
+	writeNativeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"current":  s.workDir,
+		"projects": s.workspaceProjectList(),
+	})
+}
+
+func (s *Server) serveWorkspaceRemove(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeNativeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+		return
+	}
+	var req struct {
+		Path string `json:"path"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil || strings.TrimSpace(req.Path) == "" {
+		writeNativeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "缺少 path"})
+		return
+	}
+	abs, err := resolveUserPath(req.Path)
+	if err != nil {
+		writeNativeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	s.wsMu.Lock()
+	if s.workDir != "" && strings.EqualFold(filepath.Clean(s.workDir), abs) {
+		s.wsMu.Unlock()
+		writeNativeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "当前工作区不能从列表移除"})
+		return
+	}
+	next := make([]string, 0, len(s.wsProjects))
+	for _, p := range s.wsProjects {
+		if strings.EqualFold(p, abs) {
+			continue
+		}
+		next = append(next, p)
+	}
+	s.wsProjects = next
+	s.saveWorkspaceProjectsLocked()
+	s.wsMu.Unlock()
+	writeNativeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"current":  s.workDir,
+		"projects": s.workspaceProjectList(),
+	})
 }

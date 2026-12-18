@@ -33,7 +33,46 @@ type confirmDecision struct {
 
 type confirmEntry struct {
 	toolName string
+	tier     string
 	ch       chan confirmDecision
+}
+
+// fast 模式核心能力通过可选接口探测：核心尚未合入 fast API 时（如旧分支），
+// 桥接层仍可正常编译与运行，只是 fast 放行能力为空操作。
+type fastL1Granter interface{ GrantFastL1ForSession() }
+type fastL1Checker interface{ IsFastL1Granted() bool }
+
+// fastL1Granted 查询核心当前会话是否已一键放行全部 L1_ELEVATED 非高危操作。
+func (s *Server) fastL1Granted() bool {
+	if c, ok := any(s.agent).(fastL1Checker); ok {
+		return c.IsFastL1Granted()
+	}
+	return false
+}
+
+// grantFastL1 调用核心一键放行全部 L1_ELEVATED 操作（不影响 L2_CRITICAL / L3_FORBIDDEN）。
+func (s *Server) grantFastL1() bool {
+	if g, ok := any(s.agent).(fastL1Granter); ok {
+		g.GrantFastL1ForSession()
+		return true
+	}
+	return false
+}
+
+// riskTierLabel 返回风控等级的展示文案（与 UI 保持一致）。
+func riskTierLabel(tier string) string {
+	switch tier {
+	case agent2.RiskL0Safe:
+		return "安全操作"
+	case agent2.RiskL1Elevated:
+		return "可控风险"
+	case agent2.RiskL2Critical:
+		return "极高危操作"
+	case agent2.RiskL3Forbidden:
+		return "禁止操作"
+	default:
+		return "待评估"
+	}
 }
 
 type planDecision struct {
@@ -52,6 +91,11 @@ type Server struct {
 	confirmID     atomic.Uint64
 	planApprovals map[string]chan planDecision
 	askUsers      map[string]chan agent2.AskUserResponse
+
+	// 最近项目（工作区）列表：/api/workspace/* 维护，持久化到用户配置目录。
+	wsMu       sync.Mutex
+	wsProjects []string
+	wsLoaded   bool
 }
 
 // New 创建统一服务实例，mode 通常为 "web" 或 "desktop"。
@@ -85,6 +129,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tools", s.handleTools)
 	mux.HandleFunc("GET /api/models", s.handleModelsGet)
 	mux.HandleFunc("POST /api/models", s.handleModelsSet)
+	mux.HandleFunc("POST /api/models/add", s.handleModelsAdd)
+	mux.HandleFunc("POST /api/models/remove", s.handleModelsRemove)
 	mux.HandleFunc("GET /api/permissions", s.handlePermissionsGet)
 	mux.HandleFunc("POST /api/permissions", s.handlePermissionsSet)
 	mux.HandleFunc("GET /api/sessions", s.handleListSessions)
@@ -148,6 +194,7 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 		"rag":                s.agent.RAGStatus(),
 		"metrics":            s.agent.GetMetrics(),
 		"permission_mode":    s.agent.GetPermissionMode(),
+		"fast_l1_granted":    s.fastL1Granted(),
 		"risky_tools":        s.agent.GetRiskyTools(),
 		"session_allowed":    s.agent.GetSessionAllowed(),
 		"context_tokens":     s.agent.EstimateContextTokens(),
@@ -164,8 +211,53 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleModelsGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"current": s.agent.Model,
-		"models":  s.agent.GetModels(),
+		"current":   s.agent.Model,
+		"models":    s.agent.GetModels(),
+		"endpoints": s.agent.GetModelEndpoints(),
+	})
+}
+
+func (s *Server) handleModelsAdd(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Model   string `json:"model"`
+		BaseURL string `json:"base_url"`
+		APIKey  string `json:"api_key"`
+	}
+	if err := readJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	if err := s.agent.AddModel(agent2.ModelEndpoint{
+		Model:   req.Model,
+		BaseURL: req.BaseURL,
+		APIKey:  req.APIKey,
+	}); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"current":   s.agent.Model,
+		"models":    s.agent.GetModels(),
+		"endpoints": s.agent.GetModelEndpoints(),
+	})
+}
+
+func (s *Server) handleModelsRemove(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Model string `json:"model"`
+	}
+	if err := readJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	if !s.agent.RemoveModel(req.Model) {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "无法移除该模型（可能是当前使用中的模型或不存在）"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"current":   s.agent.Model,
+		"models":    s.agent.GetModels(),
+		"endpoints": s.agent.GetModelEndpoints(),
 	})
 }
 
@@ -192,6 +284,7 @@ func (s *Server) handlePermissionsGet(w http.ResponseWriter, r *http.Request) {
 		"mode":            s.agent.GetPermissionMode(),
 		"risky_tools":     s.agent.GetRiskyTools(),
 		"session_allowed": s.agent.GetSessionAllowed(),
+		"fast_l1_granted": s.fastL1Granted(),
 	})
 }
 
@@ -200,6 +293,7 @@ func (s *Server) handlePermissionsSet(w http.ResponseWriter, r *http.Request) {
 		Mode                string   `json:"mode"`
 		ClearSessionAllowed bool     `json:"clear_session_allowed"`
 		RiskyTools          []string `json:"risky_tools,omitempty"`
+		GrantFastL1         bool     `json:"grant_fast_l1"`
 	}
 	if err := readJSONBody(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
@@ -217,10 +311,14 @@ func (s *Server) handlePermissionsSet(w http.ResponseWriter, r *http.Request) {
 	if req.RiskyTools != nil {
 		s.agent.SetRiskyTools(req.RiskyTools)
 	}
+	if req.GrantFastL1 {
+		s.grantFastL1()
+	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"mode":            s.agent.GetPermissionMode(),
 		"risky_tools":     s.agent.GetRiskyTools(),
 		"session_allowed": s.agent.GetSessionAllowed(),
+		"fast_l1_granted": s.fastL1Granted(),
 	})
 }
 
@@ -436,6 +534,7 @@ func (s *Server) handleConfirm(w http.ResponseWriter, r *http.Request) {
 		Approved    bool   `json:"approved"`
 		Reason      string `json:"reason"`
 		AlwaysAllow bool   `json:"always_allow"`
+		FastAllow   bool   `json:"fast_allow"`
 	}
 	if err := readJSONBody(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
@@ -451,13 +550,21 @@ func (s *Server) handleConfirm(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]interface{}{"error": "审批请求已过期或不存在"})
 		return
 	}
-	if req.Approved && req.AlwaysAllow && entry.toolName != "" {
+	// L2_CRITICAL 极高危操作不受“本会话始终允许”和 fast 放行影响，必须逐次审批。
+	if req.Approved && req.AlwaysAllow && entry.toolName != "" && entry.tier != agent2.RiskL2Critical {
 		s.agent.AllowToolForSession(entry.toolName)
+	}
+	// fast_allow：批准非 L2 操作时一键放行本会话全部 L1_ELEVATED（ScopeFastL1）。
+	fastApplied := false
+	if req.Approved && req.FastAllow && entry.tier != agent2.RiskL2Critical {
+		fastApplied = s.grantFastL1()
 	}
 	entry.ch <- confirmDecision{Approved: req.Approved, Reason: req.Reason, AlwaysAllow: req.AlwaysAllow}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"ok":              true,
 		"session_allowed": s.agent.GetSessionAllowed(),
+		"fast_l1_granted": s.fastL1Granted(),
+		"fast_l1_applied": fastApplied,
 	})
 }
 
@@ -582,15 +689,21 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	s.agent.OnToolConfirmWithContext = func(confirmCtx context.Context, call agent2.ToolCall) (bool, string) {
 		cid := fmt.Sprintf("cfm_%d", s.confirmID.Add(1))
 		ch := make(chan confirmDecision, 1)
+		risk := s.agent.EvaluateToolRisk(call)
 		s.confirmMu.Lock()
-		s.confirms[cid] = confirmEntry{toolName: call.Function.Name, ch: ch}
+		s.confirms[cid] = confirmEntry{toolName: call.Function.Name, tier: risk.Tier, ch: ch}
 		s.confirmMu.Unlock()
 
 		sendEvent("confirm", map[string]interface{}{
-			"confirm_id":   cid,
-			"tool_call_id": call.ID,
-			"name":         call.Function.Name,
-			"arguments":    call.Function.Arguments,
+			"confirm_id":      cid,
+			"tool_call_id":    call.ID,
+			"name":            call.Function.Name,
+			"arguments":       call.Function.Arguments,
+			"tier":            risk.Tier,
+			"tier_label":      riskTierLabel(risk.Tier),
+			"reason":          risk.Reason,
+			"permission_mode": s.agent.GetPermissionMode(),
+			"fast_l1_granted": s.fastL1Granted(),
 		})
 
 		cleanup := func() {
