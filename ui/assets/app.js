@@ -1160,9 +1160,12 @@
     init(mode) {
       this.mode = mode === 'desktop' ? 'desktop' : 'web';
       const app = this.mode === 'desktop';
+      // 原生能力必须同时满足「桌面模式」与「原生桥探测成功」，避免仅凭 mode 点亮
+      // 实际不可用的入口。appExtra 是纯前端增量，不依赖宿主桥。
+      const bridged = app && HostBridge.available;
       this.cap = {
-        hostFS: app,
-        nativeWindow: app,
+        hostFS: bridged,
+        nativeWindow: bridged,
         appExtra: app,
         allowShell: app,
         unrestrictedFS: app,
@@ -1182,7 +1185,21 @@
   };
 
   const HostBridge = {
-    available: !!(window.runtime || window.wails || window.go),
+    // available 由原生桥端点探测决定，不再依赖 Wails 注入对象（本项目 WebView 走外部
+    // HTTP 服务，Wails 的 /wails/runtime.js 与 bindings 默认不可用）。
+    available: false,
+    async probe() {
+      try {
+        const res = await fetch('/api/native/ping', { cache: 'no-store' });
+        const data = await res.json().catch(() => ({}));
+        this.available = res.ok && data.native === true;
+      } catch (_) {
+        this.available = false;
+      }
+      // 桥就绪后重算能力表，点亮 native-window / host-fs 槽位。
+      Platform.init(Platform.mode);
+      return this.available;
+    },
     bind() {
       const map = { winMinimize: 'window.minimize', winMaximize: 'window.maximize', winClose: 'window.close' };
       Object.keys(map).forEach((id) => {
@@ -1192,17 +1209,26 @@
       const ws = $('btnSwitchWorkspace');
       if (ws) ws.addEventListener('click', () => this.call('workspace.pick'));
     },
-    call(action) {
+    async call(action) {
       if (!this.available) {
-        toast('需要桌面桥接（阶段 4）才能调用：' + action, 'info');
-        return Promise.resolve({ ok: false });
+        toast('当前运行在 Web 端，原生能力不可用：' + action, 'info');
+        return { ok: false };
       }
       try {
-        const rt = window.runtime || window.wails || window.go;
-        if (rt && typeof rt.Call === 'function') return rt.Call(action);
-        if (rt && typeof rt[action] === 'function') return rt[action]();
-      } catch (e) { toast('宿主调用失败：' + e.message, 'error'); }
-      return Promise.resolve({ ok: false });
+        const res = await apiJSON('/api/native/call', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action }),
+        });
+        if (action === 'workspace.pick' && res.ok && res.path) {
+          $('wsPath').textContent = res.path;
+          toast('工作区已切换：' + res.path, 'success');
+        }
+        return res;
+      } catch (e) {
+        toast('宿主调用失败：' + e.message, 'error');
+        return { ok: false };
+      }
     },
   };
 
@@ -1468,7 +1494,9 @@
   DragDrop.bind();
   HostBridge.bind();
   SessionTabs.render();
-  Promise.all([loadMeta(), loadTools(), loadSessions(), loadWorkspaceFiles(), loadChanges()]).then(() => {
+  Promise.all([loadMeta(), loadTools(), loadSessions(), loadWorkspaceFiles(), loadChanges()]).then(async () => {
+    // 元数据已确定 mode，此时探测原生桥；成功则重算能力表点亮 App 专属入口。
+    await HostBridge.probe();
     if (state.currentSessionId) loadSessionMessages(state.currentSessionId);
   });
 })();
