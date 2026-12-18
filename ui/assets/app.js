@@ -35,10 +35,19 @@
     { name: '/clear', desc: '清空当前上下文并新建会话', action: () => triggerNewSessionModal() },
   ];
 
+  const SUN_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
+  const MOON_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
+
   function applyTheme(theme) {
     state.theme = theme;
     document.documentElement.setAttribute('data-theme', theme);
     localStorage.setItem('goagent_theme', theme);
+    // 按钮显示"点击后将切换到的主题"：深色时给太阳+浅色，浅色时给月亮+深色
+    const toLight = theme === 'dark';
+    const icon = $('themeIcon'), label = $('themeLabel'), btn = $('btnTheme');
+    if (icon) icon.innerHTML = toLight ? SUN_SVG : MOON_SVG;
+    if (label) label.textContent = toLight ? '浅色' : '深色';
+    if (btn) btn.title = toLight ? '切换到浅色主题' : '切换到深色主题';
   }
 
   function toast(msg, kind = 'info') {
