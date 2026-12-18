@@ -2,6 +2,9 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -115,4 +118,119 @@ func TestRetrieveAndInject(t *testing.T) {
 	if len(a.Messages) != before {
 		t.Errorf("second injection should replace, len before=%d after=%d", before, len(a.Messages))
 	}
+}
+
+func TestNewOpenAIEmbeddingServiceEnvOverride(t *testing.T) {
+	t.Run("default fallback", func(t *testing.T) {
+		t.Setenv("EMBEDDING_BASE_URL", "")
+		t.Setenv("EMBEDDING_API_KEY", "")
+		t.Setenv("EMBEDDING_MODEL", "")
+
+		svc := NewOpenAIEmbeddingService("https://main.example.com/v1/", "main-key")
+		if svc.BaseURL != "https://main.example.com/v1" {
+			t.Fatalf("expected trimmed main BaseURL, got %q", svc.BaseURL)
+		}
+		if svc.APIKey != "main-key" {
+			t.Fatalf("expected main APIKey, got %q", svc.APIKey)
+		}
+		if svc.Model != "text-embedding-3-small" {
+			t.Fatalf("expected default model text-embedding-3-small, got %q", svc.Model)
+		}
+	})
+
+	t.Run("override base URL without embedding key isolates main key", func(t *testing.T) {
+		t.Setenv("EMBEDDING_BASE_URL", " http://127.0.0.1:11434/v1/ ")
+		t.Setenv("EMBEDDING_API_KEY", "")
+		t.Setenv("EMBEDDING_MODEL", "")
+
+		svc := NewOpenAIEmbeddingService("https://main.example.com", "main-secret-key")
+		if svc.BaseURL != "http://127.0.0.1:11434/v1" {
+			t.Fatalf("expected override BaseURL, got %q", svc.BaseURL)
+		}
+		if svc.APIKey != "" {
+			t.Fatalf("expected empty APIKey to avoid main key leakage, got %q", svc.APIKey)
+		}
+	})
+
+	t.Run("override all embedding env vars", func(t *testing.T) {
+		t.Setenv("EMBEDDING_BASE_URL", "https://emb.example.com/v1/")
+		t.Setenv("EMBEDDING_API_KEY", "emb-key")
+		t.Setenv("EMBEDDING_MODEL", "bge-m3")
+
+		svc := NewOpenAIEmbeddingService("https://main.example.com", "main-key")
+		if svc.BaseURL != "https://emb.example.com/v1" {
+			t.Fatalf("expected override BaseURL, got %q", svc.BaseURL)
+		}
+		if svc.APIKey != "emb-key" {
+			t.Fatalf("expected override APIKey, got %q", svc.APIKey)
+		}
+		if svc.Model != "bge-m3" {
+			t.Fatalf("expected override Model bge-m3, got %q", svc.Model)
+		}
+	})
+
+	t.Run("override API key only", func(t *testing.T) {
+		t.Setenv("EMBEDDING_BASE_URL", "")
+		t.Setenv("EMBEDDING_API_KEY", "emb-only-key")
+		t.Setenv("EMBEDDING_MODEL", "")
+
+		svc := NewOpenAIEmbeddingService("https://main.example.com/v1", "main-key")
+		if svc.BaseURL != "https://main.example.com/v1" {
+			t.Fatalf("expected main BaseURL, got %q", svc.BaseURL)
+		}
+		if svc.APIKey != "emb-only-key" {
+			t.Fatalf("expected override APIKey, got %q", svc.APIKey)
+		}
+	})
+}
+
+func TestOpenAIEmbeddingServiceEmbed(t *testing.T) {
+	runCase := func(t *testing.T, apiKey string, wantAuthHeader string) {
+		t.Helper()
+		var gotPath string
+		var gotAuth string
+		var gotReq embeddingRequest
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath = r.URL.Path
+			gotAuth = r.Header.Get("Authorization")
+			if err := json.NewDecoder(r.Body).Decode(&gotReq); err != nil {
+				t.Fatalf("decode request failed: %v", err)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"index":1,"embedding":[0.3,0.4]},{"index":0,"embedding":[0.1,0.2]}]}`))
+		}))
+		defer srv.Close()
+
+		svc := &OpenAIEmbeddingService{
+			BaseURL: srv.URL,
+			APIKey:  apiKey,
+			Model:   "bge-m3",
+			Client:  srv.Client(),
+		}
+		vecs, err := svc.Embed(context.Background(), []string{"hello", "world"})
+		if err != nil {
+			t.Fatalf("Embed failed: %v", err)
+		}
+		if gotPath != "/v1/embeddings" {
+			t.Fatalf("expected path /v1/embeddings, got %q", gotPath)
+		}
+		if gotAuth != wantAuthHeader {
+			t.Fatalf("expected Authorization %q, got %q", wantAuthHeader, gotAuth)
+		}
+		if gotReq.Model != "bge-m3" || len(gotReq.Input) != 2 || gotReq.Input[0] != "hello" || gotReq.Input[1] != "world" {
+			t.Fatalf("unexpected request payload: %+v", gotReq)
+		}
+		if len(vecs) != 2 || len(vecs[0]) != 2 || vecs[0][0] != 0.1 || vecs[1][0] != 0.3 {
+			t.Fatalf("unexpected vectors: %+v", vecs)
+		}
+	}
+
+	t.Run("with API key", func(t *testing.T) {
+		runCase(t, "emb-secret", "Bearer emb-secret")
+	})
+
+	t.Run("without API key", func(t *testing.T) {
+		runCase(t, "", "")
+	})
 }

@@ -99,3 +99,13 @@ func TestListProcesses(t *testing.T) {
 		t.Fatalf("ListProcesses returned empty output")
 	}
 }
+
+func TestWrapSandboxCommand(t *testing.T) {
+	if SandboxCapability() == "" {
+		t.Fatal("SandboxCapability should not be empty")
+	}
+	cmd := WrapSandboxCommand(context.Background(), SandboxOptions{WorkDir: t.TempDir()}, "go", "version")
+	if cmd == nil {
+		t.Fatal("WrapSandboxCommand returned nil")
+	}
+}

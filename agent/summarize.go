@@ -151,6 +151,15 @@ func (a *Agent) TrimWithSummary(ctx context.Context) error {
 		return nil
 	}
 
+	// L1 零成本微压缩：优先折叠早期大型工具输出，能降回预算内则跳过 LLM 摘要调用
+	if a.MicroCompact(MicroCompactKeepRecent) > 0 {
+		overHistory = len(a.Messages) > a.MaxHistory
+		overTokens = a.MaxContextTokens > 0 && estimateMessagesTokens(a.Messages) > a.MaxContextTokens
+		if !overHistory && !overTokens {
+			return nil
+		}
+	}
+
 	difference := len(a.Messages) - a.MaxHistory
 	if difference <= 1 {
 		difference = len(a.Messages) / 2

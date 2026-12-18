@@ -86,6 +86,7 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 		if a.OnToolEvent != nil {
 			a.OnToolEvent(c, phase, detail)
 		}
+		a.emitEvent(EventTool, ToolEventData{Call: c, Phase: phase, Detail: detail})
 	}
 
 	if ctx.Err() != nil {
@@ -151,6 +152,17 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 	}
 
 	if dec.Tier == RiskL1Elevated || dec.Tier == RiskL2Critical {
+		if a.GetRunMode() == ModePlan {
+			log.Warn("规划模式拦截非只读工具", "plugin", name, "tier", dec.Tier)
+			a.Metrics.RecordTool(name, 0, fmt.Errorf("规划模式拦截: %s", dec.Reason))
+			a.RecordAudit(name, dec.Tier, "denied", "规划模式拦截: "+dec.Reason, args)
+			emit("denied", "规划模式仅允许只读操作: "+dec.Reason)
+			return Message{
+				Role:       "tool",
+				ToolCallID: c.ID,
+				Message:    "当前处于规划模式（Plan Mode），仅允许只读调研；完成方案后请调用 exit_plan_mode 提交审批。",
+			}
+		}
 		mode := a.GetPermissionMode()
 		if mode == PermissionReadOnly {
 			log.Warn("只读模式拦截操作", "plugin", name, "tier", dec.Tier)
@@ -233,6 +245,19 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 			Role:       "tool",
 			ToolCallID: c.ID,
 			Message:    "工具调用已中断：运行被取消或收到新的插话指令",
+		}
+	}
+
+	if a.Hooks != nil {
+		hRes, _ := a.Hooks.Run(ctx, HookPreToolUse, name, args)
+		if hRes.Blocked {
+			a.RecordAudit(name, dec.Tier, "denied", "PreToolUse Hook 拦截: "+hRes.Reason, args)
+			emit("denied", "Hook 拦截: "+hRes.Reason)
+			return Message{
+				Role:       "tool",
+				ToolCallID: c.ID,
+				Message:    "PreToolUse Hook 已拦截该工具调用：" + hRes.Reason,
+			}
 		}
 	}
 
@@ -331,7 +356,12 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 
 	log.Debug("插件执行成功", "plugin", name, "elapsed", elapsed)
 	a.RecordTrace(TraceEvent{Type: "tool_completed", Tool: name, DurationMs: elapsed.Milliseconds(), Status: "ok"})
-	fitResult := fitToolResult(name, result)
+	if a.Hooks != nil {
+		if hRes, _ := a.Hooks.Run(ctx, HookPostToolUse, name, args); strings.TrimSpace(hRes.Output) != "" {
+			result = result + "\n\n[PostToolUse Hook 输出]\n" + hRes.Output
+		}
+	}
+	fitResult := a.fitAndSpillToolResult(c.ID, name, result)
 	if dec.Tier == RiskL0Safe && !isSubAgent && a.ToolCache != nil && a.ToolCache.IsCacheable(name) {
 		a.ToolCache.Set(name, args, fitResult)
 	}

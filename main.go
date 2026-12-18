@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -27,6 +28,7 @@ func main() {
 	promptFlag := flag.String("p", "", "单次非交互指令（执行完毕后直接退出）")
 	modeFlag := flag.String("mode", "", "初始权限模式: readonly | ask | auto")
 	modelFlag := flag.String("model", "", "覆盖推理模型名称")
+	outputFormatFlag := flag.String("output-format", "text", "单次模式输出格式: text | json")
 	flag.Parse()
 
 	log.SetLevel(log.WarnLevel)
@@ -215,6 +217,13 @@ func main() {
 		return nil
 	}
 
+	isHeadlessJSON := strings.EqualFold(strings.TrimSpace(*outputFormatFlag), "json") && (strings.TrimSpace(*promptFlag) != "")
+	if isHeadlessJSON {
+		ag.OnReasoningChunk = nil
+		ag.OnStepsUpdate = nil
+		ag.OnToolEvent = nil
+	}
+
 	// 检测管道 stdin（如 git diff | go run . -p "总结改动"）
 	pipedInput := readPipedStdin()
 	singlePrompt := strings.TrimSpace(*promptFlag)
@@ -226,6 +235,27 @@ func main() {
 			} else {
 				combined = combined + "\n\n【标准输入内容】\n" + pipedInput
 			}
+		}
+		if strings.EqualFold(strings.TrimSpace(*outputFormatFlag), "json") {
+			ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
+			defer cancel()
+			out, runErr := ag.Run(ctx, combined)
+			payload := map[string]interface{}{
+				"ok":      runErr == nil,
+				"output":  out,
+				"mode":    ag.GetPermissionMode(),
+				"metrics": ag.GetMetrics(),
+			}
+			if runErr != nil {
+				payload["error"] = runErr.Error()
+			}
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(payload)
+			if runErr != nil {
+				os.Exit(1)
+			}
+			return
 		}
 		if err := runTurn(combined); err != nil {
 			fmt.Fprintf(os.Stderr, "Agent 错误: %v\n", err)

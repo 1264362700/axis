@@ -246,3 +246,182 @@ func TestPipelineRejectsCyclicDAG(t *testing.T) {
 		t.Fatalf("expected cyclic dependency error, got %v", err)
 	}
 }
+
+func TestUnlimitedMaxStepRunsPastOldLimit(t *testing.T) {
+	var step atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := int(step.Add(1))
+		w.Header().Set("Content-Type", "text/event-stream")
+		if cur <= 30 {
+			argsJSON, _ := json.Marshal(map[string]int{"a": cur})
+			callJSON, _ := json.Marshal(string(argsJSON))
+			_, _ = w.Write([]byte(`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c","type":"function","function":{"name":"read_file","arguments":` + string(callJSON) + `}}]}}]}` + "\n\n" + "data: [DONE]\n\n"))
+			return
+		}
+		_, _ = w.Write([]byte(sseTextResponse("30 steps completed")))
+	}))
+	defer srv.Close()
+
+	a := NewAgent()
+	a.TraceDir = t.TempDir()
+	a.BaseUrl = srv.URL
+	a.Model = "mock-free"
+	if a.MaxStep != 0 {
+		t.Fatalf("expected default MaxStep=0 (unlimited), got %d", a.MaxStep)
+	}
+	ro := &countingTool{name: "read_file"}
+	_ = a.Register(ro)
+
+	out, err := a.Run(context.Background(), "run 30 steps")
+	if err != nil {
+		t.Fatalf("expected unlimited run to succeed, got err: %v", err)
+	}
+	if out != "30 steps completed" || ro.calls.Load() != 30 {
+		t.Fatalf("expected 30 tool calls and completion, got out=%q calls=%d", out, ro.calls.Load())
+	}
+}
+
+func TestAdaptiveStepsAndBudgetHookExtendLimit(t *testing.T) {
+	// 1. AdaptiveSteps 自动扩容
+	var step1 atomic.Int32
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := int(step1.Add(1))
+		w.Header().Set("Content-Type", "text/event-stream")
+		if cur <= 4 {
+			argsJSON, _ := json.Marshal(map[string]int{"a": cur})
+			callJSON, _ := json.Marshal(string(argsJSON))
+			_, _ = w.Write([]byte(`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c","type":"function","function":{"name":"read_file","arguments":` + string(callJSON) + `}}]}}]}` + "\n\n" + "data: [DONE]\n\n"))
+			return
+		}
+		_, _ = w.Write([]byte(sseTextResponse("adaptive ok")))
+	}))
+	defer srv1.Close()
+
+	a1 := NewAgent()
+	a1.TraceDir = t.TempDir()
+	a1.BaseUrl = srv1.URL
+	a1.Model = "mock-free"
+	a1.MaxStep = 2
+	a1.AdaptiveSteps = true
+	a1.StepExtendSize = 2
+	_ = a1.Register(&countingTool{name: "read_file"})
+
+	out1, err := a1.Run(context.Background(), "adaptive test")
+	if err != nil || out1 != "adaptive ok" {
+		t.Fatalf("expected adaptive extension to complete, got out=%q err=%v", out1, err)
+	}
+
+	// 2. OnStepBudgetReached 回调扩容
+	var step2 atomic.Int32
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := int(step2.Add(1))
+		w.Header().Set("Content-Type", "text/event-stream")
+		if cur <= 3 {
+			argsJSON, _ := json.Marshal(map[string]int{"a": cur})
+			callJSON, _ := json.Marshal(string(argsJSON))
+			_, _ = w.Write([]byte(`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c","type":"function","function":{"name":"read_file","arguments":` + string(callJSON) + `}}]}}]}` + "\n\n" + "data: [DONE]\n\n"))
+			return
+		}
+		_, _ = w.Write([]byte(sseTextResponse("hook ok")))
+	}))
+	defer srv2.Close()
+
+	a2 := NewAgent()
+	a2.TraceDir = t.TempDir()
+	a2.BaseUrl = srv2.URL
+	a2.Model = "mock-free"
+	a2.MaxStep = 2
+	hookCalled := false
+	a2.OnStepBudgetReached = func(currentStep, maxStep int) int {
+		hookCalled = true
+		return 2
+	}
+	_ = a2.Register(&countingTool{name: "read_file"})
+
+	out2, err := a2.Run(context.Background(), "hook test")
+	if err != nil || out2 != "hook ok" || !hookCalled {
+		t.Fatalf("expected hook extension to complete, got out=%q err=%v hook=%v", out2, err, hookCalled)
+	}
+}
+
+func TestUnlimitedMaxStepDoomLoopHardFuse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req struct {
+			Tools []any `json:"tools"`
+		}
+		_ = json.Unmarshal(body, &req)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if len(req.Tools) == 0 {
+			_, _ = w.Write([]byte(sseTextResponse("fused wrap-up")))
+			return
+		}
+		_, _ = w.Write([]byte(`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c","type":"function","function":{"name":"read_file","arguments":"{\"a\":1}"}}]}}]}` + "\n\n" + "data: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	a := NewAgent()
+	a.TraceDir = t.TempDir()
+	a.BaseUrl = srv.URL
+	a.Model = "mock-free"
+	a.MaxStep = 0
+	_ = a.Register(&countingTool{name: "read_file"})
+
+	out, err := a.Run(context.Background(), "stuck loop")
+	if err != nil {
+		t.Fatalf("expected doom-loop hard fuse soft wrap-up, got err: %v", err)
+	}
+	if out != "fused wrap-up" {
+		t.Fatalf("expected fused wrap-up, got %q", out)
+	}
+}
+
+func TestEventBusSubscribeUnsubscribeAndPanicIsolation(t *testing.T) {
+	var round atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := round.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if cur == 1 || cur == 3 {
+			_, _ = w.Write([]byte(`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"a\":1}"}}]}}]}` + "\n\n" + "data: [DONE]\n\n"))
+			return
+		}
+		_, _ = w.Write([]byte(sseTextResponse("done")))
+	}))
+	defer srv.Close()
+
+	a := NewAgent()
+	a.TraceDir = t.TempDir()
+	a.BaseUrl = srv.URL
+	a.Model = "mock-free"
+	_ = a.Register(&countingTool{name: "read_file"})
+
+	// 1. 注册一个会 panic 的监听器，验证不会拖垮主循环
+	unsubPanic := a.Subscribe(func(ev Event) {
+		panic("bad subscriber")
+	})
+	defer unsubPanic()
+
+	// 2. 注册正常监听器，验证统一收到 run_state / tool / trace
+	seen := make(map[EventType]int)
+	unsub := a.Subscribe(func(ev Event) {
+		seen[ev.Type]++
+	})
+
+	if _, err := a.Run(context.Background(), "turn 1"); err != nil {
+		t.Fatalf("Run failed despite panic isolation: %v", err)
+	}
+	if seen[EventRunState] == 0 || seen[EventTool] == 0 || seen[EventTrace] == 0 {
+		t.Fatalf("expected run_state/tool/trace events, got %+v", seen)
+	}
+
+	// 3. 取消订阅后不再收到新事件
+	unsub()
+	beforeTotal := seen[EventRunState] + seen[EventTool] + seen[EventTrace]
+	if _, err := a.Run(context.Background(), "turn 2"); err != nil {
+		t.Fatalf("Run turn 2 failed: %v", err)
+	}
+	afterTotal := seen[EventRunState] + seen[EventTool] + seen[EventTrace]
+	if afterTotal != beforeTotal {
+		t.Fatalf("expected no events after unsubscribe, before=%d after=%d", beforeTotal, afterTotal)
+	}
+}

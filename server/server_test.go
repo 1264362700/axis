@@ -2,9 +2,14 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	agent2 "agent/agent"
@@ -153,5 +158,135 @@ func TestCoreSignatureEndpoints(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || len(ag.ExperienceStore.List("")) != 1 {
 		t.Fatalf("POST /api/experiences failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestSanitizeClientError(t *testing.T) {
+	rawURL := &url.Error{
+		Op:  "Post",
+		URL: "https://kilo-free-gateway.example.workers.dev/v1/chat/completions",
+		Err: errors.New("EOF"),
+	}
+	got := sanitizeClientError(rawURL)
+	if strings.Contains(got, "https://") || strings.Contains(got, "workers.dev") || strings.Contains(got, "EOF") {
+		t.Fatalf("sanitizeClientError leaked raw URL/EOF: %q", got)
+	}
+	if got != "模型服务连接异常，请稍后重试" {
+		t.Fatalf("unexpected sanitized message: %q", got)
+	}
+
+	if got := sanitizeClientError(context.Canceled); got != "请求已取消" {
+		t.Fatalf("expected canceled message, got %q", got)
+	}
+	if got := sanitizeClientError(context.DeadlineExceeded); got != "请求处理超时，请稍后重试" {
+		t.Fatalf("expected timeout message, got %q", got)
+	}
+	if got := sanitizeClientError(errors.New("模型名称或接口地址（BASE_URL）不存在")); got != "模型名称或接口地址（BASE_URL）不存在" {
+		t.Fatalf("friendly message should be preserved, got %q", got)
+	}
+}
+
+func TestChatStreamSanitizesUpstreamEOFError(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Fatal("ResponseWriter does not implement http.Hijacker")
+		}
+		conn, _, err := hj.Hijack()
+		if err != nil {
+			t.Fatalf("Hijack failed: %v", err)
+		}
+		_ = conn.Close()
+	}))
+	defer upstream.Close()
+
+	ag := agent2.NewAgent()
+	ag.Model = "test-model"
+	ag.BaseUrl = upstream.URL
+	ag.ApiKey = "secret-key"
+	_ = ag.EnableMemorySupport(t.TempDir())
+
+	h := New(ag, "web").Handler()
+	req := httptest.NewRequest(http.MethodPost, "/api/chat/stream", bytes.NewBufferString(`{"message":"hi"}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	body := rec.Body.String()
+	if !strings.Contains(body, "event: error") {
+		t.Fatalf("expected SSE error event, got: %s", body)
+	}
+	for _, forbidden := range []string{"http://", "https://", "Post \"", "EOF", "127.0.0.1"} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("SSE error event leaked internal detail %q: %s", forbidden, body)
+		}
+	}
+	if !strings.Contains(body, "模型服务连接异常，请稍后重试") && !strings.Contains(body, "上游模型服务连接意外中断") {
+		t.Fatalf("expected friendly upstream error in SSE body, got: %s", body)
+	}
+}
+
+func TestPhase2TaskAndModeEndpoints(t *testing.T) {
+	ag := agent2.NewAgent()
+	ag.Model = "test-model"
+	_ = ag.EnableMemorySupport(t.TempDir())
+	h := New(ag, "web").Handler()
+
+	// 1. GET /api/tasks
+	req := httptest.NewRequest(http.MethodGet, "/api/tasks", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/tasks failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. POST /api/mode -> plan, GET /api/mode
+	req = httptest.NewRequest(http.MethodPost, "/api/mode", bytes.NewBufferString(`{"mode":"plan"}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || ag.GetRunMode() != agent2.ModePlan {
+		t.Fatalf("POST /api/mode failed: %d mode=%s", rec.Code, ag.GetRunMode())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/mode", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"plan"`) {
+		t.Fatalf("GET /api/mode failed: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestChatStreamEmitsRetrySSEEvent(t *testing.T) {
+	var attempts atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"error":{"message":"upstream bad gateway"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer upstream.Close()
+
+	ag := agent2.NewAgent()
+	ag.Model = "test-model"
+	ag.BaseUrl = upstream.URL
+	ag.ApiKey = "secret-key"
+	_ = ag.EnableMemorySupport(t.TempDir())
+
+	h := New(ag, "web").Handler()
+	req := httptest.NewRequest(http.MethodPost, "/api/chat/stream", bytes.NewBufferString(`{"message":"hi"}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	body := rec.Body.String()
+	if !strings.Contains(body, "event: retry") {
+		t.Fatalf("expected SSE retry event, got: %s", body)
+	}
+	for _, want := range []string{`"attempt":1`, `"max_attempts":2`, `"delay_ms":500`, `"model":"test-model"`, `502`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("expected %s in SSE retry payload, got: %s", want, body)
+		}
 	}
 }

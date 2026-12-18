@@ -48,7 +48,7 @@ func (s *Server) handleFSTree(w http.ResponseWriter, r *http.Request) {
 	}
 	baseDir, err := s.sandbox.BaseDir()
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
+		writeInternalError(w, "获取工作区根目录失败", err)
 		return
 	}
 	nodes, err := readTreeNodes(baseDir, absPath, depth)
@@ -104,7 +104,7 @@ func readTreeNodes(baseDir, dirAbs string, depth int) ([]fsNode, error) {
 func (s *Server) handleFSFiles(w http.ResponseWriter, r *http.Request) {
 	baseDir, err := s.sandbox.BaseDir()
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
+		writeInternalError(w, "获取工作区文件列表失败", err)
 		return
 	}
 	const maxFiles = 500
@@ -160,7 +160,7 @@ func (s *Server) handleFSRead(w http.ResponseWriter, r *http.Request) {
 	}
 	data, err := os.ReadFile(absPath)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
+		writeInternalError(w, "读取工作区文件失败", err)
 		return
 	}
 	content := strings.ReplaceAll(string(data), "\r\n", "\n")

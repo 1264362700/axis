@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -24,9 +23,10 @@ type RunCommand struct {
 }
 
 type RunCommandArgs struct {
-	Command string `json:"command"`
-	Args    string `json:"args,omitempty"` // 可选参数，支持单双引号与转义
-	Cwd     string `json:"cwd,omitempty"`  // 可选子目录（相对于工作区根目录）
+	Command       string `json:"command"`
+	Args          string `json:"args,omitempty"`           // 可选参数，支持单双引号与转义
+	Cwd           string `json:"cwd,omitempty"`            // 可选子目录（相对于工作区根目录）
+	BypassSandbox bool   `json:"bypass_sandbox,omitempty"` // 申请绕过 OS 沙箱执行（需审批）
 }
 
 func NewRunCommand(workDir string) *RunCommand {
@@ -203,9 +203,10 @@ func (r *RunCommand) Execute(ctx context.Context, argument string) (string, erro
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(r.TimeoutSec)*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(runCtx, args.Command, cmdArgs...)
-	cmd.Dir = workDir
-	platform.PrepareCommand(cmd)
+	cmd := platform.WrapSandboxCommand(runCtx, platform.SandboxOptions{
+		WorkDir: workDir,
+		Bypass:  args.BypassSandbox,
+	}, args.Command, cmdArgs...)
 
 	output, err := cmd.CombinedOutput()
 	outStr := platform.NormalizeNewlines(string(output))
@@ -237,6 +238,10 @@ func (r *RunCommand) Definition() tool.ToolDefinition {
 				"cwd": map[string]any{
 					"type":        "string",
 					"description": "可选：相对于工作区根目录的子目录，如 'agent' 或 'cmd/web'",
+				},
+				"bypass_sandbox": map[string]any{
+					"type":        "boolean",
+					"description": "可选：申请绕过 OS 沙箱限制（仅在需要联网或访问工作区外资源时使用，需人工审批）",
 				},
 			},
 			"required": []string{"command"},

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"sort"
 	"strings"
@@ -239,7 +240,17 @@ func (m *Message) openAIMessage(stripImages bool) map[string]interface{} {
 func (a *Agent) buildOpenAIMessages(stripImages bool) []interface{} {
 	out := make([]interface{}, 0, len(a.Messages))
 	for i := range a.Messages {
-		out = append(out, a.Messages[i].openAIMessage(stripImages))
+		m := a.Messages[i].openAIMessage(stripImages)
+		if i == 0 && a.EnablePromptCache && a.Messages[i].Role == "system" {
+			m["content"] = []map[string]interface{}{
+				{
+					"type":          "text",
+					"text":          a.Messages[i].Message,
+					"cache_control": map[string]string{"type": "ephemeral"},
+				},
+			}
+		}
+		out = append(out, m)
 	}
 	return out
 }
@@ -277,6 +288,60 @@ type apiError struct {
 
 func (e *apiError) Error() string {
 	return fmt.Sprintf("LLM API 错误 (HTTP %d): %s", e.StatusCode, e.Msg)
+}
+
+// transportError 封装底层网络/流读取异常，对外暴露脱敏后的友好文案，同时保留 Raw 供 errors.Is 与内部日志使用。
+type transportError struct {
+	Msg string
+	Raw error
+}
+
+func (e *transportError) Error() string {
+	return e.Msg
+}
+
+func (e *transportError) Unwrap() error {
+	return e.Raw
+}
+
+func formatFriendlyTransportError(err error) string {
+	if errors.Is(err, context.Canceled) {
+		return "请求已取消"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "上游模型服务响应超时，请稍后重试"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "上游模型服务响应超时，请稍后重试"
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return "上游模型服务连接意外中断，请稍后重试"
+	}
+	low := strings.ToLower(err.Error())
+	if strings.Contains(low, "eof") {
+		return "上游模型服务连接意外中断，请稍后重试"
+	}
+	for _, kw := range []string{"connection refused", "connection reset", "no such host", "dial tcp", "tls:", "x509:"} {
+		if strings.Contains(low, kw) {
+			return "无法连接到上游模型服务，请检查网络或服务状态后重试"
+		}
+	}
+	return "上游模型服务网络异常，请稍后重试"
+}
+
+func formatFriendlyStreamError(err error) string {
+	if errors.Is(err, context.Canceled) {
+		return "请求已取消"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "上游模型流式响应超时，请稍后重试"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "上游模型流式响应超时，请稍后重试"
+	}
+	return "上游模型流式响应意外中断，请稍后重试"
 }
 
 func formatFriendlyAPIError(statusCode int, rawBody string) string {
@@ -443,8 +508,18 @@ func (a *Agent) sendMessageStreamWithOptions(ctx context.Context, onChunk func(s
 	}()
 
 	// 若启用了多模型路由器且配置了多个可用模型，按健康度选路并在 429/5xx/402/404/网络异常时自动故障转移。
+	preferredModel := a.Model
+	if a.Router != nil {
+		role := "executor"
+		if a.GetRunMode() == ModePlan {
+			role = "planner"
+		}
+		if rm := strings.TrimSpace(a.Router.ModelForRole(role)); rm != "" {
+			preferredModel = rm
+		}
+	}
 	if a.Router != nil && a.Router.IsEnabled() && len(a.AvailableModels) > 1 {
-		candidates := a.Router.PickCandidates(a.Model, a.AvailableModels)
+		candidates := a.Router.PickCandidates(preferredModel, a.AvailableModels)
 		if len(candidates) > 0 {
 			prevModel := a.Model
 			var lastErr error
@@ -470,6 +545,13 @@ func (a *Agent) sendMessageStreamWithOptions(ctx context.Context, onChunk func(s
 							Timestamp:   time.Now(),
 						})
 					}
+					a.emitEvent(EventFailover, FailoverEvent{
+						FromModel:   prevModel,
+						ToModel:     candidate,
+						Reason:      reason,
+						CooldownSec: cooldownSec,
+						Timestamp:   time.Now(),
+					})
 					a.Model = candidate
 					a.applyModelEndpointLocked(candidate)
 				} else if candidate != a.Model {
@@ -484,9 +566,22 @@ func (a *Agent) sendMessageStreamWithOptions(ctx context.Context, onChunk func(s
 					attempts = llmMaxAttempts
 				}
 				candStart := time.Now()
+				var lastElapsed time.Duration
 				for attempt := 0; attempt < attempts; attempt++ {
 					if attempt > 0 {
 						backoff := time.Duration(attempt) * llmRetryBase
+						reason := ""
+						if lastErr != nil {
+							reason = truncLong(lastErr.Error(), 160)
+						}
+						a.emitEvent(EventRetry, RetryEventData{
+							Model:       candidate,
+							Attempt:     attempt,
+							MaxAttempts: attempts - 1,
+							DelayMs:     backoff.Milliseconds(),
+							ElapsedMs:   lastElapsed.Milliseconds(),
+							Reason:      reason,
+						})
 						log.Warn("LLM 请求失败，准备重试", "model", candidate, "attempt", attempt+1, "backoff", backoff, "err", lastErr)
 						select {
 						case <-ctx.Done():
@@ -495,6 +590,7 @@ func (a *Agent) sendMessageStreamWithOptions(ctx context.Context, onChunk func(s
 						case <-time.After(backoff):
 						}
 					}
+					attemptStart := time.Now()
 					msg, u, emitted, err := a.sendMessageOnceForTarget(ctx, candidate, baseURL, apiKey, onChunk, false, disableTools)
 					usage = u
 					if err == nil {
@@ -514,6 +610,7 @@ func (a *Agent) sendMessageStreamWithOptions(ctx context.Context, onChunk func(s
 						emitted = emitted2
 					}
 					lastErr = err
+					lastElapsed = time.Since(attemptStart)
 					if emitted || !isFailoverEligible(err) {
 						reqErr = err
 						return msg, err
@@ -531,9 +628,22 @@ func (a *Agent) sendMessageStreamWithOptions(ctx context.Context, onChunk func(s
 	}
 
 	var lastErr error
+	var lastElapsed time.Duration
 	for attempt := 0; attempt < llmMaxAttempts; attempt++ {
 		if attempt > 0 {
 			backoff := time.Duration(attempt) * llmRetryBase
+			reason := ""
+			if lastErr != nil {
+				reason = truncLong(lastErr.Error(), 160)
+			}
+			a.emitEvent(EventRetry, RetryEventData{
+				Model:       a.Model,
+				Attempt:     attempt,
+				MaxAttempts: llmMaxAttempts - 1,
+				DelayMs:     backoff.Milliseconds(),
+				ElapsedMs:   lastElapsed.Milliseconds(),
+				Reason:      reason,
+			})
 			log.Warn("LLM 请求失败，准备重试", "attempt", attempt+1, "backoff", backoff, "err", lastErr)
 			select {
 			case <-ctx.Done():
@@ -542,6 +652,7 @@ func (a *Agent) sendMessageStreamWithOptions(ctx context.Context, onChunk func(s
 			case <-time.After(backoff):
 			}
 		}
+		attemptStart := time.Now()
 		msg, u, emitted, err := a.sendMessageOnce(ctx, onChunk, false, disableTools)
 		usage = u
 		if err == nil {
@@ -559,6 +670,7 @@ func (a *Agent) sendMessageStreamWithOptions(ctx context.Context, onChunk func(s
 			emitted = emitted2
 		}
 		lastErr = err
+		lastElapsed = time.Since(attemptStart)
 		// 已输出部分内容或不可重试的错误：立即失败，不再重试，并保留已输出的部分消息
 		if emitted || !isRetryable(err) {
 			reqErr = err
@@ -603,14 +715,16 @@ func (a *Agent) sendMessageOnceForTarget(ctx context.Context, model, baseURL, ap
 	url := buildOpenAIEndpoint(baseURL, "/v1/chat/completions")
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewBuffer(jsonData))
 	if err != nil {
-		return nil, usage, false, fmt.Errorf("创建 HTTP 请求失败: %w", err)
+		log.Error("创建 LLM HTTP 请求失败", "model", model, "err", err)
+		return nil, usage, false, &transportError{Msg: "模型请求地址配置异常，请检查服务配置", Raw: err}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 
 	resp, err := a.httpClient().Do(req)
 	if err != nil {
-		return nil, usage, false, err
+		log.Warn("LLM 网络请求失败", "model", model, "err", err)
+		return nil, usage, false, &transportError{Msg: formatFriendlyTransportError(err), Raw: err}
 	}
 	defer resp.Body.Close()
 
@@ -659,6 +773,7 @@ func (a *Agent) sendMessageOnceForTarget(ctx context.Context, model, baseURL, ap
 						if a.OnReasoningChunk != nil {
 							a.OnReasoningChunk(rDelta)
 						}
+						a.emitEvent(EventReasoning, rDelta)
 					}
 					if delta.Content != "" {
 						sb.WriteString(delta.Content)
@@ -703,7 +818,8 @@ func (a *Agent) sendMessageOnceForTarget(ctx context.Context, model, baseURL, ap
 					Role:      "assistant",
 				}
 			}
-			return partial, usage, emitted, fmt.Errorf("读取流式响应失败: %w", err)
+			log.Warn("读取 LLM 流式响应失败", "model", model, "err", err)
+			return partial, usage, emitted, &transportError{Msg: formatFriendlyStreamError(err), Raw: err}
 		}
 	}
 

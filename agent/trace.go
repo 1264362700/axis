@@ -109,6 +109,7 @@ func (a *Agent) RecordTrace(ev TraceEvent) {
 	if a.OnTraceEvent != nil {
 		a.OnTraceEvent(ev)
 	}
+	a.emitEvent(EventTrace, ev)
 }
 
 func pruneOldTraces(dir string, maxFiles int) {

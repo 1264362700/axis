@@ -11,8 +11,10 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -211,6 +213,9 @@ func (a *Agent) EnableMCP(command string, args ...string) error {
 	if err != nil {
 		return fmt.Errorf("启动 MCP 客户端: %w", err)
 	}
+	a.mcpMu.Lock()
+	a.mcpClients = append(a.mcpClients, mcpClient)
+	a.mcpMu.Unlock()
 	for _, t := range mcpClient.Tools() {
 		w := &MCPToolWrapper{
 			client: mcpClient,
@@ -226,4 +231,98 @@ func (a *Agent) EnableMCP(command string, args ...string) error {
 	}
 	log.Info("MCP 接入完成", "server", mcpClient.serverInfo.Name, "tools", len(mcpClient.Tools()))
 	return nil
+}
+
+// MCPServerConfig 描述 mcp.json 中的单个 MCP Server 条目。
+type MCPServerConfig struct {
+	Name     string   `json:"name"`
+	Command  string   `json:"command"`
+	Args     []string `json:"args,omitempty"`
+	Disabled bool     `json:"disabled,omitempty"`
+}
+
+// LoadMCPConfigs 从 ~/.goagent/mcp.json 与 <workDir>/.goagent/mcp.json 读取多 Server 配置（同名项目级覆盖全局）。
+func LoadMCPConfigs(workDir string) []MCPServerConfig {
+	byName := make(map[string]MCPServerConfig)
+	var order []string
+	var paths []string
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		paths = append(paths, filepath.Join(home, ".goagent", "mcp.json"))
+	}
+	if strings.TrimSpace(workDir) != "" {
+		paths = append(paths, filepath.Join(workDir, ".goagent", "mcp.json"))
+	}
+	for _, p := range paths {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		var cfg struct {
+			Servers []MCPServerConfig `json:"servers"`
+		}
+		if err := json.Unmarshal(data, &cfg); err != nil {
+			log.Warn("解析 mcp.json 失败，已跳过", "path", p, "err", err)
+			continue
+		}
+		for _, srv := range cfg.Servers {
+			key := strings.TrimSpace(srv.Name)
+			if key == "" {
+				key = strings.TrimSpace(srv.Command)
+			}
+			if key == "" {
+				continue
+			}
+			if _, exists := byName[key]; !exists {
+				order = append(order, key)
+			}
+			byName[key] = srv
+		}
+	}
+	out := make([]MCPServerConfig, 0, len(order))
+	for _, k := range order {
+		if !byName[k].Disabled && strings.TrimSpace(byName[k].Command) != "" {
+			out = append(out, byName[k])
+		}
+	}
+	return out
+}
+
+// EnableMCPServers 批量接入多个已启用的 MCP Server，返回成功挂载数。
+func (a *Agent) EnableMCPServers(configs []MCPServerConfig) int {
+	connected := 0
+	for _, cfg := range configs {
+		if cfg.Disabled || strings.TrimSpace(cfg.Command) == "" {
+			continue
+		}
+		if err := a.EnableMCP(cfg.Command, cfg.Args...); err != nil {
+			log.Warn("MCP Server 接入失败，已跳过", "name", cfg.Name, "command", cfg.Command, "err", err)
+			continue
+		}
+		connected++
+	}
+	return connected
+}
+
+// Close 优雅关闭所有已挂载的外部资源（如 MCP 服务子进程与后台任务），可安全重复调用。
+func (a *Agent) Close() error {
+	if a == nil {
+		return nil
+	}
+	if a.Tasks != nil {
+		a.Tasks.KillAll()
+	}
+	a.mcpMu.Lock()
+	clients := a.mcpClients
+	a.mcpClients = nil
+	a.mcpMu.Unlock()
+
+	var errs []error
+	for _, c := range clients {
+		if c != nil {
+			if err := c.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
 }

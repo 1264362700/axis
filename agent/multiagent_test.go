@@ -202,3 +202,52 @@ func TestSubAgentReceivesSystemPromptAndLeastPrivilege(t *testing.T) {
 		t.Errorf("reviewer should not have write_file")
 	}
 }
+
+func TestAsyncSubAgentExecution(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"async done\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	a := NewAgent()
+	a.Model = "mock"
+	a.ApiKey = "test"
+	a.BaseUrl = srv.URL
+	if err := a.EnableMultiAgent(); err != nil {
+		t.Fatal(err)
+	}
+
+	resTool, err := a.registry.GetTool("researcher")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := resTool.Execute(context.Background(), `{"task":"异步调研","async":true}`)
+	if err != nil {
+		t.Fatalf("async execute failed: %v", err)
+	}
+	var initResp struct {
+		SubagentID string `json:"subagent_id"`
+		Status     string `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(out), &initResp); err != nil {
+		t.Fatalf("invalid async json: %v", err)
+	}
+	if initResp.SubagentID == "" || initResp.Status != "running" {
+		t.Fatalf("unexpected async init response: %+v", initResp)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		res, ok := a.GetSubAgentResult(initResp.SubagentID)
+		if ok && res.Status == "completed" {
+			if res.Output != "async done" {
+				t.Fatalf("expected 'async done', got %q", res.Output)
+			}
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatalf("async subagent did not complete in time")
+}

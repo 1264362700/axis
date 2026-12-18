@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -211,4 +212,25 @@ func (m *mockMCPCaller) Call(ctx context.Context, name string, arguments map[str
 		return "", m.err
 	}
 	return m.resp, nil
+}
+
+func TestLoadMCPConfigs(t *testing.T) {
+	dir := t.TempDir()
+	cfgDir := filepath.Join(dir, ".goagent")
+	if err := os.MkdirAll(cfgDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	raw := `{
+  "servers": [
+    {"name": "gopls", "command": "gopls", "args": ["mcp"]},
+    {"name": "disabled-srv", "command": "echo", "disabled": true}
+  ]
+}`
+	if err := os.WriteFile(filepath.Join(cfgDir, "mcp.json"), []byte(raw), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfgs := LoadMCPConfigs(dir)
+	if len(cfgs) != 1 || cfgs[0].Name != "gopls" {
+		t.Fatalf("expected only enabled gopls server, got: %+v", cfgs)
+	}
 }

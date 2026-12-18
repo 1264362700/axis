@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/charmbracelet/log"
@@ -22,7 +23,7 @@ import (
 
 const (
 	subAgentTaskTimeout = 180 * time.Second // 单个子任务超时
-	subAgentMaxStep     = 12                // 子 Agent 最大推理步数
+	subAgentMaxStep     = 0                 // 子 Agent 默认不限步数（由任务超时与 Doom Loop 熔断兜底）
 )
 
 // SubAgentTool 把一个子 Agent 包装成工具。
@@ -49,6 +50,15 @@ func (s *SubAgentTool) Definition() tool.ToolDefinition {
 					"type":        "string",
 					"description": "派发给该专家的完整子任务描述，要自包含（对方看不到主对话），说清目标、约束和期望输出格式",
 				},
+				"async": map[string]any{
+					"type":        "boolean",
+					"description": "是否异步后台执行。为 true 时立即返回 subagent_id，完成后通过事件总线/消息队列唤醒主 Agent",
+				},
+				"workspace": map[string]any{
+					"type":        "string",
+					"enum":        []string{"inherit", "worktree"},
+					"description": "工作区模式：inherit 共享父工作区（默认），worktree 分配独立 git worktree 隔离分支",
+				},
 			},
 			"required": []string{"task"},
 		},
@@ -57,7 +67,9 @@ func (s *SubAgentTool) Definition() tool.ToolDefinition {
 
 func (s *SubAgentTool) Execute(ctx context.Context, argument string) (string, error) {
 	var args struct {
-		Task string `json:"task"`
+		Task      string `json:"task"`
+		Async     bool   `json:"async"`
+		Workspace string `json:"workspace"`
 	}
 	if err := json.Unmarshal([]byte(argument), &args); err != nil {
 		return "", fmt.Errorf("参数解析失败: %w", err)
@@ -71,12 +83,76 @@ func (s *SubAgentTool) Execute(ctx context.Context, argument string) (string, er
 		return "", fmt.Errorf("创建子 Agent 失败: %w", err)
 	}
 
+	var wt *WorktreeSession
+	if strings.EqualFold(strings.TrimSpace(args.Workspace), "worktree") {
+		wt, err = CreateWorktree(ctx, s.parent.WorkDir, s.Name)
+		if err != nil {
+			return "", fmt.Errorf("创建隔离 worktree 失败: %w", err)
+		}
+		child.WorkDir = wt.Path
+	}
+
+	runChild := func(runCtx context.Context) (string, error) {
+		answer, runErr := child.Run(runCtx, args.Task)
+		if wt != nil {
+			diffSummary, _ := WorktreeDiff(context.Background(), wt.Path)
+			if runErr == nil && diffSummary != "" {
+				answer = fmt.Sprintf("%s\n\n[Worktree 分支: %s | 路径: %s]\n变更摘要:\n%s", answer, wt.Branch, wt.Path, diffSummary)
+			}
+		}
+		return answer, runErr
+	}
+
+	if args.Async {
+		id := fmt.Sprintf("sub-%s-%d", s.Name, subAgentSeq.Add(1))
+		s.parent.setSubAgentResult(id, SubAgentRunResult{
+			ID:        id,
+			Agent:     s.Name,
+			Status:    "running",
+			StartedAt: time.Now(),
+		})
+		s.parent.emitEvent(EventSubAgent, map[string]interface{}{
+			"id": id, "agent": s.Name, "status": "running",
+		})
+		go func() {
+			subCtx, cancel := context.WithTimeout(context.Background(), subAgentTaskTimeout)
+			defer cancel()
+			answer, runErr := runChild(subCtx)
+			res := SubAgentRunResult{
+				ID:      id,
+				Agent:   s.Name,
+				EndedAt: time.Now(),
+			}
+			if runErr != nil {
+				res.Status = "failed"
+				res.Error = runErr.Error()
+			} else {
+				res.Status = "completed"
+				res.Output = answer
+			}
+			s.parent.setSubAgentResult(id, res)
+			s.parent.emitEvent(EventSubAgent, res)
+			if st := s.parent.GetRunStatus(); st.Phase != "" && st.Phase != RunPhaseIdle {
+				_, _ = s.parent.Enqueue(EnqueueRequest{
+					Message: fmt.Sprintf("[异步子智能体完成] %s (%s) 状态=%s\n%s", s.Name, id, res.Status, truncate(answer+res.Error, 1000)),
+					Mode:    InputModeInject,
+				})
+			}
+		}()
+		b, _ := json.Marshal(map[string]interface{}{
+			"subagent_id": id,
+			"agent":       s.Name,
+			"status":      "running",
+		})
+		return string(b), nil
+	}
+
 	log.Info("多智能体派发", "agent", s.Name, "task", truncate(args.Task, 80))
 
 	subCtx, cancel := context.WithTimeout(ctx, subAgentTaskTimeout)
 	defer cancel()
 
-	answer, err := child.Run(subCtx, args.Task)
+	answer, err := runChild(subCtx)
 	if err != nil {
 		if IsInterrupted(err) {
 			return "", err
@@ -86,6 +162,39 @@ func (s *SubAgentTool) Execute(ctx context.Context, argument string) (string, er
 	}
 	log.Info("子 Agent 完成", "agent", s.Name, "answer_len", len(answer))
 	return fmt.Sprintf("【%s 的回答】\n%s", s.Name, answer), nil
+}
+
+var subAgentSeq atomic.Int64
+
+// SubAgentRunResult 记录异步子智能体的执行状态与结果。
+type SubAgentRunResult struct {
+	ID        string    `json:"id"`
+	Agent     string    `json:"agent"`
+	Status    string    `json:"status"`
+	Output    string    `json:"output,omitempty"`
+	Error     string    `json:"error,omitempty"`
+	StartedAt time.Time `json:"started_at,omitempty"`
+	EndedAt   time.Time `json:"ended_at,omitempty"`
+}
+
+func (a *Agent) setSubAgentResult(id string, res SubAgentRunResult) {
+	a.subAgentsMu.Lock()
+	if a.subAgents == nil {
+		a.subAgents = make(map[string]SubAgentRunResult)
+	}
+	a.subAgents[id] = res
+	a.subAgentsMu.Unlock()
+}
+
+// GetSubAgentResult 查询异步子智能体结果。
+func (a *Agent) GetSubAgentResult(id string) (SubAgentRunResult, bool) {
+	a.subAgentsMu.RLock()
+	defer a.subAgentsMu.RUnlock()
+	if a.subAgents == nil {
+		return SubAgentRunResult{}, false
+	}
+	res, ok := a.subAgents[id]
+	return res, ok
 }
 
 // newChildAgent 从父 Agent 派生一个默认子 Agent（保留向后兼容）。
@@ -114,12 +223,19 @@ func (a *Agent) newChildAgentWithConfig(systemPrompt string, allowedTools []stri
 		sessionAllowMap[k] = true
 	}
 
+	childMaxStep := a.SubAgentMaxStep
+	if childMaxStep <= 0 {
+		childMaxStep = subAgentMaxStep
+	}
+
 	child := &Agent{
 		SystemPrompt:             systemPrompt,
 		Model:                    a.Model,
 		BaseUrl:                  a.BaseUrl,
 		ApiKey:                   a.ApiKey,
-		MaxStep:                  subAgentMaxStep,
+		MaxStep:                  childMaxStep,
+		AdaptiveSteps:            a.AdaptiveSteps,
+		StepExtendSize:           a.StepExtendSize,
 		MaxHistory:               a.MaxHistory,
 		MaxContextTokens:         a.MaxContextTokens,
 		Profile:                  a.Profile,
@@ -142,6 +258,7 @@ func (a *Agent) newChildAgentWithConfig(systemPrompt string, allowedTools []stri
 		OnToolConfirm:            a.OnToolConfirm,
 		OnToolConfirmWithContext: a.OnToolConfirmWithContext,
 		OnToolEvent:              a.OnToolEvent,
+		Events:                   a.Events,
 		riskyTools:               a.riskyTools,
 	}
 

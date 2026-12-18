@@ -131,6 +131,10 @@ func NewAgent(ctx context.Context, opts Options) (*agent2.Agent, error) {
 				log.Info("MCP 工具已接入")
 			}
 		}
+		if cfgs := agent2.LoadMCPConfigs(ag.WorkDir); len(cfgs) > 0 {
+			n := ag.EnableMCPServers(cfgs)
+			log.Info("已从 mcp.json 加载 MCP 服务", "connected", n, "configured", len(cfgs))
+		}
 	}
 
 	sandbox := plugins.NewFileSandbox(ag.WorkDir)
@@ -200,9 +204,18 @@ func NewAgent(ctx context.Context, opts Options) (*agent2.Agent, error) {
 		&plugins.FindFiles{FileSandbox: sandbox},
 		gitInspect,
 		agent2.NewUpdateStepsTool(ag),
+		agent2.NewExitPlanModeTool(ag),
+		agent2.NewAskUserTool(ag),
 		&plugins.HttpClient{},
 		&plugins.Search{},
 		runCmd,
+	}
+
+	if runCmd.AllowShell {
+		standardTools = append(standardTools,
+			agent2.NewRunBackgroundTaskTool(ag),
+			agent2.NewManageTaskTool(ag),
+		)
 	}
 
 	if isHostProfile(profile) {
@@ -237,6 +250,17 @@ func NewAgent(ctx context.Context, opts Options) (*agent2.Agent, error) {
 	ag.EnableSkills()
 	ag.EnableExperiences("", ag.WorkDir)
 	ag.EnableModelFailover(60 * time.Second)
+	if isHostProfile(profile) {
+		ag.Hooks = agent2.NewHookEngine(ag.WorkDir, agent2.LoadHooksConfig(ag.WorkDir))
+	}
+
+	log.Info("[SECURITY] Agent 权限边界已装配",
+		"profile", profile,
+		"work_dir", ag.WorkDir,
+		"unrestricted_fs", sandbox.Unrestricted,
+		"allow_shell", runCmd.AllowShell,
+		"permission_mode", ag.GetPermissionMode(),
+	)
 
 	return ag, nil
 }

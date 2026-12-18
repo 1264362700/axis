@@ -22,6 +22,8 @@ type AuditEntry struct {
 	Arguments string    `json:"arguments,omitempty"`
 }
 
+const maxAuditFileBytes = 5 * 1024 * 1024
+
 var auditFileMu sync.Mutex
 
 func (a *Agent) auditPath() string {
@@ -31,11 +33,10 @@ func (a *Agent) auditPath() string {
 	return filepath.Join(platform.ConfigDir(), "audit.jsonl")
 }
 
-// RecordAudit 将一条安全决策写入 JSONL 审计日志（失败不阻断主流程）。
+// RecordAudit 将一条安全决策写入 JSONL 审计日志（自动脱敏密钥并支持超限轮转，失败不阻断主流程）。
 func (a *Agent) RecordAudit(toolName, tier, decision, reason, args string) {
-	if len(args) > 512 {
-		args = args[:512] + "..."
-	}
+	args = sanitizeTraceDetail(args)
+	reason = sanitizeTraceDetail(reason)
 	entry := AuditEntry{
 		Timestamp: time.Now(),
 		Profile:   a.Profile,
@@ -55,6 +56,11 @@ func (a *Agent) RecordAudit(toolName, tier, decision, reason, args string) {
 	auditFileMu.Lock()
 	defer auditFileMu.Unlock()
 	_ = os.MkdirAll(filepath.Dir(p), 0o755)
+	if info, statErr := os.Stat(p); statErr == nil && info.Size() >= maxAuditFileBytes {
+		backup := p + ".1"
+		_ = os.Remove(backup)
+		_ = os.Rename(p, backup)
+	}
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		return

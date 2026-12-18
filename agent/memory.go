@@ -94,6 +94,9 @@ func (m *MemoryStore) Create(title string) *Session {
 
 // Save 保存会话
 func (m *MemoryStore) Save(s *Session) error {
+	if s == nil || !isSafeSessionID(s.ID) {
+		return fmt.Errorf("无效会话 ID")
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s.UpdatedAt = time.Now()
@@ -101,7 +104,23 @@ func (m *MemoryStore) Save(s *Session) error {
 	return m.save(s)
 }
 
+func isSafeSessionID(id string) bool {
+	if id == "" || len(id) > 80 {
+		return false
+	}
+	for _, r := range id {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 func (m *MemoryStore) save(s *Session) error {
+	if s == nil || !isSafeSessionID(s.ID) {
+		return fmt.Errorf("无效会话 ID")
+	}
 	path := filepath.Join(m.Dir, s.ID+".json")
 	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
@@ -139,6 +158,9 @@ func (m *MemoryStore) List() []*Session {
 
 // Delete 删除会话
 func (m *MemoryStore) Delete(id string) error {
+	if !isSafeSessionID(id) {
+		return fmt.Errorf("无效会话 ID: %q", id)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.sessions, id)
