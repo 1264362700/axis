@@ -768,11 +768,22 @@
     $('ctxText').textContent = `${fmt(tokens)} / ${fmt(maxTokens)}`;
   }
 
+  const PERM_META = {
+    readonly: { label: '只读模式', icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>' },
+    ask: { label: '审批模式', icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>' },
+    auto: { label: '自动模式', icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>' },
+  };
+
   function renderPermissionUI() {
-    document.querySelectorAll('.perm-opt').forEach((b) => b.classList.toggle('active', b.getAttribute('data-perm') === state.permissionMode));
+    document.querySelectorAll('.perm-item').forEach((b) => b.classList.toggle('active', b.getAttribute('data-perm') === state.permissionMode));
     document.querySelectorAll('#drawerPermCards .perm-card').forEach((c) => c.classList.toggle('active', c.getAttribute('data-perm') === state.permissionMode));
-    const names = { readonly: 'Read-Only', ask: 'Ask', auto: 'Auto' };
+    const names = { readonly: '只读', ask: '审批', auto: '自动' };
     $('sbPerm').textContent = `权限: ${names[state.permissionMode] || state.permissionMode}`;
+    const meta = PERM_META[state.permissionMode] || PERM_META.ask;
+    const picker = $('permSwitch');
+    if (picker) picker.dataset.mode = state.permissionMode;
+    if ($('permTriggerIcon')) $('permTriggerIcon').innerHTML = meta.icon;
+    if ($('permTriggerLabel')) $('permTriggerLabel').textContent = meta.label;
   }
 
   function renderPermissionsPane() {
@@ -792,9 +803,12 @@
       toast(`权限模式已切换为：${mode}`, 'success');
     } catch (e) { toast('切换权限失败: ' + e.message, 'error'); }
   }
-  document.querySelectorAll('.perm-opt, #drawerPermCards .perm-card').forEach((btn) => {
-    btn.addEventListener('click', () => setPermissionMode(btn.getAttribute('data-perm')));
+  document.querySelectorAll('.perm-item, #drawerPermCards .perm-card').forEach((btn) => {
+    btn.addEventListener('click', () => { setPermissionMode(btn.getAttribute('data-perm')); $('permMenu').hidden = true; });
   });
+  $('btnPermPicker').addEventListener('click', (e) => { e.stopPropagation(); $('permMenu').hidden = !$('permMenu').hidden; });
+  $('permMenu').addEventListener('click', (e) => e.stopPropagation());
+  document.addEventListener('click', () => { $('permMenu').hidden = true; });
   $('btnClearAllowlist').addEventListener('click', async () => {
     try {
       const res = await apiJSON('/api/permissions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ clear_session_allowed: true }) });
@@ -1502,6 +1516,7 @@
   };
 
   applyTheme(state.theme);
+  renderPermissionUI();
   Settings.applyStored();
   Platform.init('web');
   CmdPalette.bind();
