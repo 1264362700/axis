@@ -1,10 +1,12 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -13,6 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	agent2 "agent/agent"
 	"agent/plugins"
@@ -543,5 +546,143 @@ func TestModelsSyncStoreFetchEndpoints(t *testing.T) {
 		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), want) {
 			t.Fatalf("expected %s from %s: %d %s", want, path, rec.Code, rec.Body.String())
 		}
+	}
+}
+
+func TestAskUserAndPlanApprovalFlow(t *testing.T) {
+	var round atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := round.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n == 1 {
+			// 第一轮：模型发起 ask_user_question 工具调用
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_ask_1\",\"type\":\"function\",\"function\":{\"name\":\"ask_user_question\",\"arguments\":\"{\\\"questions\\\":[{\\\"question\\\":\\\"你想吃哪一个？\\\",\\\"options\\\":[\\\"西红柿鸡蛋面\\\",\\\"黄焖鸡米饭\\\"]}]}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			return
+		}
+		// 第二轮：模型拿到工具结果后返回最终文本
+		raw, _ := io.ReadAll(r.Body)
+		if !strings.Contains(string(raw), "西红柿鸡蛋面") {
+			t.Errorf("expected tool answer in second request, got: %s", string(raw))
+		}
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"好的，已为你记录：西红柿鸡蛋面\"},\"finish_reason\":\"stop\"}]}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	ag := agent2.NewAgent()
+	ag.Model = "test-model"
+	ag.BaseUrl = upstream.URL
+	ag.ApiKey = "sk-test"
+	_ = ag.EnableMemorySupport(t.TempDir())
+	_ = ag.Register(agent2.NewAskUserTool(ag))
+
+	srv := New(ag, "web")
+	apiSrv := httptest.NewServer(srv.Handler())
+	defer apiSrv.Close()
+
+	// 1. 未知 ask_id / plan_id 应返回 404
+	resp404, err := http.Post(apiSrv.URL+"/api/ask_user", "application/json", strings.NewReader(`{"ask_id":"missing","answers":{}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp404.Body.Close()
+	if resp404.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown ask_id, got %d", resp404.StatusCode)
+	}
+
+	respPlan404, err := http.Post(apiSrv.URL+"/api/plan/approve", "application/json", strings.NewReader(`{"plan_id":"missing","approved":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respPlan404.Body.Close()
+	if respPlan404.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown plan_id, got %d", respPlan404.StatusCode)
+	}
+
+	// 2. 启动流式对话，收到 ask_user 事件后提交 /api/ask_user 唤醒阻塞的工具执行
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	streamReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, apiSrv.URL+"/api/chat/stream", strings.NewReader(`{"message":"午饭吃什么"}`))
+	streamReq.Header.Set("Content-Type", "application/json")
+	streamResp, err := http.DefaultClient.Do(streamReq)
+	if err != nil {
+		t.Fatalf("chat stream request failed: %v", err)
+	}
+	defer streamResp.Body.Close()
+
+	scanner := bufio.NewScanner(streamResp.Body)
+	var curEvent string
+	var gotAskEvent, gotDoneOK bool
+	var fullChunks strings.Builder
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.HasPrefix(line, "event:") {
+			curEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+			continue
+		}
+		if strings.HasPrefix(line, "data:") {
+			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			switch curEvent {
+			case "ask_user":
+				var ev struct {
+					AskID string `json:"ask_id"`
+				}
+				if err := json.Unmarshal([]byte(data), &ev); err != nil {
+					t.Fatalf("invalid ask_user payload: %s err=%v", data, err)
+				}
+				if ev.AskID == "" {
+					// EventBus 也会广播一条不含 ask_id 的通知事件，跳过并等待带 ask_id 的交互事件
+					continue
+				}
+				gotAskEvent = true
+				go func(askID string) {
+					body := `{"ask_id":"` + askID + `","answers":{"你想吃哪一个？":"西红柿鸡蛋面"}}`
+					r, err := http.Post(apiSrv.URL+"/api/ask_user", "application/json", strings.NewReader(body))
+					if err == nil {
+						_ = r.Body.Close()
+					}
+				}(ev.AskID)
+			case "chunk":
+				var c struct {
+					Text string `json:"text"`
+				}
+				if json.Unmarshal([]byte(data), &c) == nil {
+					fullChunks.WriteString(c.Text)
+				}
+			case "done":
+				if strings.Contains(data, `"ok":true`) {
+					gotDoneOK = true
+				}
+			}
+		}
+	}
+	if !gotAskEvent || !gotDoneOK {
+		t.Fatalf("expected ask_user and done(ok=true), gotAsk=%v gotDone=%v chunks=%q", gotAskEvent, gotDoneOK, fullChunks.String())
+	}
+	if !strings.Contains(fullChunks.String(), "西红柿鸡蛋面") {
+		t.Fatalf("expected final answer to include user selection, got %q", fullChunks.String())
+	}
+
+	// 3. 验证 /api/plan/approve 正常唤醒审批 channel
+	ch := make(chan planDecision, 1)
+	srv.confirmMu.Lock()
+	srv.planApprovals["plan_test_1"] = ch
+	srv.confirmMu.Unlock()
+	rPlan, err := http.Post(apiSrv.URL+"/api/plan/approve", "application/json", strings.NewReader(`{"plan_id":"plan_test_1","approved":true,"feedback":"go ahead"}`))
+	if err != nil {
+		t.Fatalf("plan approve failed: %v", err)
+	}
+	_ = rPlan.Body.Close()
+	if rPlan.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from /api/plan/approve, got %d", rPlan.StatusCode)
+	}
+	select {
+	case dec := <-ch:
+		if !dec.Approved || dec.Feedback != "go ahead" {
+			t.Fatalf("unexpected plan decision: %+v", dec)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for plan decision")
 	}
 }

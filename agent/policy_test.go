@@ -193,3 +193,20 @@ func TestNewPluginsPolicyTiers(t *testing.T) {
 		t.Fatalf("http_request POST expected L1, got %+v", d)
 	}
 }
+
+func TestEvaluateCommandPolicyInlineArgs(t *testing.T) {
+	dGo := evaluateCommandPolicy("go test ./...", "")
+	if dGo.Tier != RiskL1Elevated || dGo.ScopeKey != "run_command:go" {
+		t.Fatalf("expected L1 with run_command:go scope, got %+v", dGo)
+	}
+
+	dPs := evaluateCommandPolicy("powershell -c whoami", "")
+	if dPs.Tier != RiskL2Critical {
+		t.Fatalf("expected L2 for inline powershell, got %+v", dPs)
+	}
+
+	dSudo := evaluateCommandPolicy("sudo ls", "")
+	if dSudo.Tier != RiskL3Forbidden {
+		t.Fatalf("expected L3 for inline sudo, got %+v", dSudo)
+	}
+}

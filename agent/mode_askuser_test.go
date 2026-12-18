@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"agent/tool"
 )
@@ -74,5 +75,64 @@ func TestAskUserTool(t *testing.T) {
 	}
 	if resp.Answers["选择数据库"] != "PostgreSQL" {
 		t.Fatalf("unexpected answer: %+v", resp)
+	}
+}
+
+func TestInteractiveToolsExemptFromSingleTimeoutAndCache(t *testing.T) {
+	a := NewAgent()
+	a.ToolTimeout = 50 * time.Millisecond
+	a.ToolCache = NewToolCache(time.Minute, 16)
+	_ = a.Register(NewAskUserTool(a))
+	_ = a.Register(NewExitPlanModeTool(a))
+
+	askCalls := 0
+	a.OnAskUserWithContext = func(_ context.Context, req AskUserRequest) (AskUserResponse, error) {
+		askCalls++
+		time.Sleep(120 * time.Millisecond)
+		return AskUserResponse{
+			Answers: map[string]string{
+				req.Questions[0].Question: "面条",
+			},
+		}, nil
+	}
+
+	call := ToolCall{
+		ID: "ask_1",
+		Function: Function{
+			Name:      "ask_user_question",
+			Arguments: `{"questions":[{"question":"吃什么","options":["面条","米饭"]}]}`,
+		},
+	}
+	res1 := a.executeTools(context.Background(), []ToolCall{call})
+	if len(res1) != 1 || !strings.Contains(res1[0].Message, "面条") {
+		t.Fatalf("expected ask_user_question to succeed past ToolTimeout, got: %+v", res1)
+	}
+	res2 := a.executeTools(context.Background(), []ToolCall{call})
+	if len(res2) != 1 || !strings.Contains(res2[0].Message, "面条") {
+		t.Fatalf("expected second ask_user_question to succeed, got: %+v", res2)
+	}
+	if askCalls != 2 {
+		t.Fatalf("expected ask_user_question to bypass ToolCache, calls=%d", askCalls)
+	}
+
+	a.EnterPlanMode()
+	planCalls := 0
+	a.OnPlanApprovalWithContext = func(_ context.Context, _ string) (bool, string) {
+		planCalls++
+		time.Sleep(120 * time.Millisecond)
+		return true, "ok"
+	}
+	planRes := a.executeTools(context.Background(), []ToolCall{{
+		ID: "plan_1",
+		Function: Function{
+			Name:      "exit_plan_mode",
+			Arguments: `{"plan":"第一步：验证超时豁免"}`,
+		},
+	}})
+	if len(planRes) != 1 || !strings.Contains(planRes[0].Message, `"approved":true`) {
+		t.Fatalf("expected exit_plan_mode to succeed past ToolTimeout, got: %+v", planRes)
+	}
+	if planCalls != 1 {
+		t.Fatalf("expected 1 plan approval call, got %d", planCalls)
 	}
 }

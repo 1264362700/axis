@@ -1171,7 +1171,7 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			cleanup()
 			return false, "客户端已取消连接"
-		case <-time.After(2 * time.Minute):
+		case <-time.After(3 * time.Minute):
 			cleanup()
 			return false, "规划审批超时"
 		}
@@ -1202,13 +1202,13 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			cleanup()
 			return agent2.AskUserResponse{}, r.Context().Err()
-		case <-time.After(2 * time.Minute):
+		case <-time.After(3 * time.Minute):
 			cleanup()
 			return agent2.AskUserResponse{}, fmt.Errorf("等待用户回答超时")
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 180*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
 
 	_, err := s.agent.RunStreamWithAttachments(ctx, req.Message, req.Attachments, func(chunk string) {

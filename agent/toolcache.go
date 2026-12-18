@@ -47,6 +47,8 @@ var defaultNonCacheableTools = []string{
 	"update_steps",
 	"remember_lesson",
 	"recall_lessons",
+	"ask_user_question",
+	"exit_plan_mode",
 	"researcher",
 	"coder",
 	"reviewer",

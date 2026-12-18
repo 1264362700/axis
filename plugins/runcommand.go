@@ -36,7 +36,7 @@ func NewRunCommand(workDir string) *RunCommand {
 		AllowedCmds: platform.DefaultSafeCommands(),
 		AllowShell:  false,
 		MaxOutput:   10000, // 10KB
-		TimeoutSec:  30,
+		TimeoutSec:  60,
 	}
 }
 
@@ -67,6 +67,26 @@ func (r *RunCommand) isAllowed(cmd string) bool {
 		return true
 	}
 	return false
+}
+
+// splitCommandHead 兼容模型把参数拼进 command（如 "go test ./..."）的情况，
+// 仅拆分首个空白前的程序名并与 extraArgs 合并，后续仍严格执行白名单与路径校验。
+func splitCommandHead(cmd, extraArgs string) (string, string) {
+	trimmed := strings.TrimSpace(cmd)
+	extra := strings.TrimSpace(extraArgs)
+	idx := strings.IndexFunc(trimmed, unicode.IsSpace)
+	if idx < 0 {
+		return trimmed, extra
+	}
+	bin := trimmed[:idx]
+	inline := strings.TrimSpace(trimmed[idx:])
+	if inline == "" {
+		return bin, extra
+	}
+	if extra == "" {
+		return bin, inline
+	}
+	return bin, inline + " " + extra
 }
 
 // splitCommandArgs 解析命令行参数字符串，正确处理单引号、双引号与反斜杠转义。
@@ -158,8 +178,8 @@ func (r *RunCommand) Execute(ctx context.Context, argument string) (string, erro
 	if args.Command == "" {
 		return "", fmt.Errorf("command 不能为空")
 	}
-	// 规范化命令名：白名单校验与实际执行使用同一个字符串，避免首尾空白造成不一致。
-	args.Command = strings.TrimSpace(args.Command)
+	// 规范化命令名并兼容拆分内联参数：白名单校验与实际执行使用同一个字符串，避免首尾空白或内联参数误伤。
+	args.Command, args.Args = splitCommandHead(args.Command, args.Args)
 
 	if bad, reason := isDangerousCommand(args.Command, args.Args); bad {
 		return "", fmt.Errorf("%s", reason)
@@ -229,7 +249,7 @@ func (r *RunCommand) Definition() tool.ToolDefinition {
 			"properties": map[string]any{
 				"command": map[string]any{
 					"type":        "string",
-					"description": "要执行的命令（必须在白名单内），如 git、go、npm",
+					"description": "要执行的单个程序名（必须在白名单内），如 git、go、npm；参数请放在 args 字段",
 				},
 				"args": map[string]any{
 					"type":        "string",

@@ -162,8 +162,67 @@ func main() {
 		}
 	}
 
+	if *promptFlag == "" {
+		ag.OnAskUserWithContext = func(ctx context.Context, req agent2.AskUserRequest) (agent2.AskUserResponse, error) {
+			printMu.Lock()
+			defer printMu.Unlock()
+			if inReasoning {
+				fmt.Print("\033[0m\n")
+				inReasoning = false
+			}
+			answers := make(map[string]string, len(req.Questions))
+			for idx, q := range req.Questions {
+				if ctx.Err() != nil {
+					return agent2.AskUserResponse{}, ctx.Err()
+				}
+				modeLabel := "单选"
+				hint := "请输入编号或自定义内容，回车默认第 1 项"
+				if q.MultiSelect {
+					modeLabel = "多选"
+					hint = "可输入多个编号(逗号/空格分隔)或自定义内容，回车默认第 1 项"
+				}
+				fmt.Printf("\n\033[36m[需要确认 %d/%d · %s]\033[0m %s\n", idx+1, len(req.Questions), modeLabel, q.Question)
+				for i, opt := range q.Options {
+					fmt.Printf("  %d) %s\n", i+1, opt)
+				}
+				fmt.Printf("\033[90m(%s)\033[0m > ", hint)
+				line, _ := stdinReader.ReadString('\n')
+				if ctx.Err() != nil {
+					return agent2.AskUserResponse{}, ctx.Err()
+				}
+				answers[q.Question] = parseCLIAskAnswer(line, q)
+			}
+			return agent2.AskUserResponse{Answers: answers}, nil
+		}
+
+		ag.OnPlanApprovalWithContext = func(ctx context.Context, plan string) (bool, string) {
+			printMu.Lock()
+			defer printMu.Unlock()
+			if inReasoning {
+				fmt.Print("\033[0m\n")
+				inReasoning = false
+			}
+			fmt.Printf("\n\033[36m[规划审批]\033[0m\n%s\n", plan)
+			fmt.Print("\033[33m[y] 批准并执行 / [N] 拒绝（或直接输入修改意见）: \033[0m")
+			line, _ := stdinReader.ReadString('\n')
+			if ctx.Err() != nil {
+				return false, "运行已中断"
+			}
+			raw := strings.TrimSpace(line)
+			lower := strings.ToLower(raw)
+			switch lower {
+			case "y", "yes":
+				return true, ""
+			case "", "n", "no":
+				return false, "用户在终端拒绝了当前计划"
+			default:
+				return false, raw
+			}
+		}
+	}
+
 	runTurn := func(input string) error {
-		ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, os.Interrupt)
 		go func() {
@@ -764,4 +823,45 @@ func handleCommand(ag *agent2.Agent, input string) error {
 	default:
 		return fmt.Errorf("未知命令: %s，输入 /help 查看帮助", cmd)
 	}
+}
+
+// parseCLIAskAnswer 解析终端用户输入为结构化回答，支持单选/多选序号（1-based）及自定义文本。
+func parseCLIAskAnswer(input string, q agent2.UserQuestion) string {
+	trimmed := strings.TrimSpace(input)
+	if trimmed == "" {
+		if len(q.Options) > 0 {
+			return q.Options[0]
+		}
+		return "已跳过"
+	}
+
+	if q.MultiSelect {
+		parts := strings.FieldsFunc(trimmed, func(r rune) bool {
+			return r == ',' || r == '，' || r == '、' || r == ' ' || r == '\t'
+		})
+		seen := make(map[string]bool, len(parts))
+		picked := make([]string, 0, len(parts))
+		for _, p := range parts {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
+			val := p
+			if idx, err := strconv.Atoi(p); err == nil && idx >= 1 && idx <= len(q.Options) {
+				val = q.Options[idx-1]
+			}
+			if !seen[val] {
+				seen[val] = true
+				picked = append(picked, val)
+			}
+		}
+		if len(picked) > 0 {
+			return strings.Join(picked, "、")
+		}
+	}
+
+	if idx, err := strconv.Atoi(trimmed); err == nil && idx >= 1 && idx <= len(q.Options) {
+		return q.Options[idx-1]
+	}
+	return trimmed
 }

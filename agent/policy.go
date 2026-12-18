@@ -229,7 +229,11 @@ func EvaluateToolPolicy(workDir string, call ToolCall, customRisky map[string]bo
 }
 
 func evaluateCommandPolicy(cmd, cmdArgs string) PolicyDecision {
-	base := strings.ToLower(strings.TrimSuffix(filepath.Base(cmd), ".exe"))
+	bin := strings.TrimSpace(cmd)
+	if fields := strings.Fields(bin); len(fields) > 0 {
+		bin = fields[0]
+	}
+	base := strings.ToLower(strings.TrimSuffix(filepath.Base(bin), ".exe"))
 	full := strings.ToLower(strings.TrimSpace(cmd + " " + cmdArgs))
 
 	// L3 绝对禁区

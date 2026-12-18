@@ -212,6 +212,35 @@
             </div>
           </div>
 
+          <!-- 结构化提问交互卡片 -->
+          <div class="ask-bar" id="askUserBar" hidden>
+            <div class="ask-bar-head">
+              <span class="ask-badge">需要你的确认</span>
+              <span class="ask-bar-hint" id="askUserHint">请选择或输入回答</span>
+            </div>
+            <div class="ask-bar-body" id="askUserBody"></div>
+            <div class="ask-bar-foot">
+              <button class="ghost-btn" id="btnAskSkip" type="button">跳过 / 由你决定</button>
+              <button class="primary-btn" id="btnAskSubmit" type="button">提交回答</button>
+            </div>
+          </div>
+
+          <!-- 规划审批卡片 -->
+          <div class="plan-bar" id="planApprovalBar" hidden>
+            <div class="plan-bar-head">
+              <span class="plan-badge">规划审批</span>
+              <span class="plan-bar-hint">请确认实施计划后再开始执行</span>
+            </div>
+            <pre class="plan-bar-content" id="planApprovalContent"></pre>
+            <div class="plan-bar-foot">
+              <input type="text" id="planFeedbackInput" placeholder="打回时的修改意见（可选）">
+              <div class="plan-bar-btns">
+                <button class="danger-btn" id="btnPlanReject" type="button">打回修改</button>
+                <button class="primary-btn" id="btnPlanApprove" type="button">批准并执行</button>
+              </div>
+            </div>
+          </div>
+
           <!-- 中途插队队列条 -->
           <div class="queue-strip" id="queueStrip" hidden>
             <div class="queue-strip-info">

@@ -277,9 +277,12 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 		}
 	}
 
-	// 3. 带独立超时与安全重试执行（仅 L0 只读工具在瞬态错误时重试；SubAgentTool 保留自身 180s 超时）
+	// 3. 带独立超时与安全重试执行（仅 L0 只读工具在瞬态错误时重试；SubAgentTool 保留自身 180s 超时；人工交互工具豁免单工具 60s 超时与缓存）
 	_, isSubAgent := t.(*SubAgentTool)
-	if dec.Tier == RiskL0Safe && !isSubAgent && a.ToolCache != nil && a.ToolCache.IsCacheable(name) {
+	_, isAskUser := t.(*AskUserTool)
+	_, isExitPlan := t.(*ExitPlanModeTool)
+	isInteractiveTool := isAskUser || isExitPlan
+	if dec.Tier == RiskL0Safe && !isSubAgent && !isInteractiveTool && a.ToolCache != nil && a.ToolCache.IsCacheable(name) {
 		if cached, ok := a.ToolCache.Get(name, args); ok {
 			emit("start", "")
 			a.Metrics.RecordTool(name, 0, nil)
@@ -297,7 +300,7 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 		singleTimeout = defaultSingleToolTimeout
 	}
 	maxAttempts := 1
-	if dec.Tier == RiskL0Safe && a.ToolMaxRetries > 0 {
+	if dec.Tier == RiskL0Safe && !isInteractiveTool && a.ToolMaxRetries > 0 {
 		maxAttempts += a.ToolMaxRetries
 	}
 
@@ -325,7 +328,7 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 
 		execCtx := ctx
 		var perCancel context.CancelFunc
-		if !isSubAgent {
+		if !isSubAgent && !isInteractiveTool {
 			execCtx, perCancel = context.WithTimeout(ctx, singleTimeout)
 		}
 		result, execErr, panicked = safeExecuteTool(t, execCtx, args)
@@ -378,7 +381,7 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 		}
 	}
 	fitResult := a.fitAndSpillToolResult(c.ID, name, result)
-	if dec.Tier == RiskL0Safe && !isSubAgent && a.ToolCache != nil && a.ToolCache.IsCacheable(name) {
+	if dec.Tier == RiskL0Safe && !isSubAgent && !isInteractiveTool && a.ToolCache != nil && a.ToolCache.IsCacheable(name) {
 		a.ToolCache.Set(name, args, fitResult)
 	}
 	emit("done", truncLong(result, 2000))

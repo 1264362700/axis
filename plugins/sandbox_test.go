@@ -64,3 +64,21 @@ func TestRunCommandRejectsPathCommand(t *testing.T) {
 		}
 	}
 }
+
+func TestRunCommandSplitsInlineArgsSafely(t *testing.T) {
+	rc := NewRunCommand(t.TempDir())
+	out, err := rc.Execute(context.Background(), `{"command":"go version"}`)
+	if err != nil || !strings.Contains(out, "go version") {
+		t.Fatalf("expected inline 'go version' to succeed, got out=%q err=%v", out, err)
+	}
+
+	for _, bad := range []string{
+		`{"command":"powershell -c echo hi"}`,
+		`{"command":"/usr/bin/go version"}`,
+		`{"command":"rm -rf tmp"}`,
+	} {
+		if _, err := rc.Execute(context.Background(), bad); err == nil {
+			t.Fatalf("expected %s to remain blocked", bad)
+		}
+	}
+}

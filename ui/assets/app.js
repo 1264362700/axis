@@ -11,6 +11,9 @@
     pendingRenameId: null,
     archivedOpen: false,
     pendingConfirmId: null,
+    pendingAskId: null,
+    pendingAskQuestions: [],
+    pendingPlanId: null,
     theme: localStorage.getItem('goagent_theme') || 'dark',
     autoScroll: true,
     userTurnCount: 0,
@@ -317,34 +320,35 @@
   };
 
   const TOOL_META = {
-    run_command: { label: '执行了命令', icon: 'terminal' },
-    grep_search: { label: '搜索了代码', icon: 'search' },
-    find_files: { label: '查找了文件', icon: 'search' },
-    search: { label: '搜索了内容', icon: 'search' },
-    list_dir: { label: '查看了目录', icon: 'folder' },
-    read_file: { label: '读取了文件', icon: 'file' },
-    file_info: { label: '查看了文件信息', icon: 'file' },
-    write_file: { label: '写入了文件', icon: 'edit' },
-    edit_file: { label: '编辑了文件', icon: 'edit' },
-    delete_file: { label: '删除了文件', icon: 'edit' },
-    mkdir: { label: '创建了目录', icon: 'folder' },
-    http_get: { label: '请求了网页', icon: 'globe' },
-    http_request: { label: '发起了 HTTP 请求', icon: 'globe' },
-    multi_edit: { label: '批量编辑了文件', icon: 'edit' },
-    move_file: { label: '移动了文件', icon: 'edit' },
-    copy_file: { label: '复制了文件', icon: 'edit' },
-    git_inspect: { label: '检查了 Git 仓库', icon: 'terminal' },
-    sys_inspect: { label: '检查了系统信息', icon: 'terminal' },
-    clipboard: { label: '访问了剪贴板', icon: 'file' },
-    open_target: { label: '打开了链接', icon: 'globe' },
-    Calculator: { label: '进行了计算', icon: 'wrench' },
-    Time: { label: '查看了时间', icon: 'wrench' },
-    weather: { label: '查询了天气', icon: 'globe' },
-    search_tools: { label: '检索了工具', icon: 'wrench' },
+    read_file: { label: 'Read', icon: 'file', compact: true },
+    list_dir: { label: 'List', icon: 'folder', compact: true },
+    file_info: { label: 'Stat', icon: 'file', compact: true },
+    find_files: { label: 'Find', icon: 'search', compact: true },
+    grep_search: { label: 'Grep', icon: 'search', compact: true },
+    search_knowledge: { label: 'Knowledge', icon: 'search', compact: true },
+    search_tools: { label: 'Tools', icon: 'wrench', compact: true },
+    mkdir: { label: 'Mkdir', icon: 'folder', compact: true },
+    move_file: { label: 'Move', icon: 'edit', compact: true },
+    copy_file: { label: 'Copy', icon: 'edit', compact: true },
+    delete_file: { label: 'Delete', icon: 'edit', compact: true },
+    Time: { label: 'Time', icon: 'wrench', compact: true },
+    clipboard: { label: 'Clipboard', icon: 'file', compact: true },
+    open_target: { label: 'Open', icon: 'globe', compact: true },
+    edit_file: { label: 'Edit', icon: 'edit' },
+    write_file: { label: 'Write', icon: 'edit' },
+    multi_edit: { label: 'MultiEdit', icon: 'edit' },
+    run_command: { label: 'Run', icon: 'terminal' },
+    git_inspect: { label: 'Git', icon: 'terminal' },
+    http_get: { label: 'GET', icon: 'globe' },
+    http_request: { label: 'HTTP', icon: 'globe' },
+    search: { label: 'Search', icon: 'search' },
+    sys_inspect: { label: 'System', icon: 'terminal' },
+    ask_user_question: { label: 'Ask', icon: 'bulb' },
+    exit_plan_mode: { label: 'Plan', icon: 'file' },
   };
 
   function toolMeta(name) {
-    return TOOL_META[name] || { label: `调用了 ${name}`, icon: 'wrench' };
+    return TOOL_META[name] || { label: name, icon: 'wrench' };
   }
 
   function fmtClock(ms) {
@@ -356,8 +360,8 @@
 
   function fmtStepDur(ms) {
     const v = Math.max(1, Math.round(ms));
-    if (v < 1000) return `${v} 毫秒`;
-    if (v < 60000) return `${(v / 1000).toFixed(1).replace(/\.0$/, '')} 秒`;
+    if (v < 1000) return `${v}ms`;
+    if (v < 60000) return `${(v / 1000).toFixed(1).replace(/\.0$/, '')}s`;
     return fmtClock(v);
   }
 
@@ -388,7 +392,8 @@
     const procBody = proc.querySelector('.proc-body');
 
     const bubble = document.createElement('div');
-    bubble.className = 'msg-bubble md streaming-cursor';
+    bubble.className = 'msg-bubble md';
+    bubble.hidden = true;
     row.appendChild(bubble);
 
     const actions = document.createElement('div');
@@ -470,6 +475,8 @@
         rawText = displayed;
         if (displayed) {
           finishThinking();
+          bubble.hidden = false;
+          bubble.classList.toggle('streaming-cursor', !!isStreaming);
           bubble.innerHTML = renderMarkdown(displayed, isStreaming);
         }
         maybeScrollToBottom();
@@ -479,7 +486,10 @@
         finishThinking();
         bubble.classList.remove('streaming-cursor');
         if (!rawText && !reasoningText && stepMap.size === 0 && retryCount === 0) { clearInterval(tickTimer); row.remove(); return; }
-        if (rawText) actions.hidden = false;
+        if (rawText) {
+          bubble.hidden = false;
+          actions.hidden = false;
+        }
         finalize(abortedByUser ? 'aborted' : 'done');
       }
     );
@@ -508,7 +518,10 @@
           thinkItem.querySelector('.proc-item-head').addEventListener('click', (e) => { e.stopPropagation(); thinkItem.classList.toggle('open'); });
           procBody.appendChild(thinkItem);
         }
-        thinkItem.querySelector('.proc-think-body').textContent = reasoningText;
+        const thinkBody = thinkItem.querySelector('.proc-think-body');
+        const atBottom = thinkBody.scrollHeight - thinkBody.scrollTop - thinkBody.clientHeight < 28;
+        thinkBody.textContent = reasoningText;
+        if (atBottom) thinkBody.scrollTop = thinkBody.scrollHeight;
         showProc();
         maybeScrollToBottom();
       },
@@ -541,6 +554,7 @@
         ended = true;
         clearInterval(tickTimer);
         rawText = full || '';
+        bubble.hidden = false;
         bubble.classList.remove('streaming-cursor');
         bubble.innerHTML = renderMarkdown(rawText, false);
         if (rawText) actions.hidden = false;
@@ -552,6 +566,7 @@
         streamer.abort();
         finalize('error');
         row.className = 'msg-row error';
+        bubble.hidden = false;
         bubble.classList.remove('md', 'streaming-cursor');
         bubble.textContent = msg;
         actions.hidden = true;
@@ -564,6 +579,7 @@
         finishThinking();
         const name = evt.name || 'tool';
         const key = evt.id || '';
+        const meta = toolMeta(name);
         let entry = key ? stepMap.get(key) : null;
         if (!entry && !key) {
           for (const cand of stepMap.values()) {
@@ -572,7 +588,6 @@
         }
         if (!entry) {
           const uid = key || `${name}#${++stepSeq}`;
-          const meta = toolMeta(name);
           const item = document.createElement('div');
           item.className = 'proc-item proc-tool';
           item.innerHTML = `
@@ -586,9 +601,13 @@
             <div class="proc-detail"></div>
           `;
           item.querySelector('.proc-label').textContent = meta.label;
-          item.querySelector('.proc-item-head').addEventListener('click', (e) => { e.stopPropagation(); item.classList.toggle('open'); });
+          item.querySelector('.proc-item-head').addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (item.classList.contains('no-expand')) return;
+            item.classList.toggle('open');
+          });
           procBody.appendChild(item);
-          entry = { item, name, phase: 'start', startedAt: performance.now() };
+          entry = { item, name, meta, phase: 'start', startedAt: performance.now() };
           stepMap.set(uid, entry);
         }
         entry.phase = evt.phase || 'start';
@@ -600,9 +619,13 @@
         else if (entry.phase === 'error') { entry.item.classList.add('error'); durEl.textContent = '失败'; }
         else durEl.textContent = fmtStepDur(performance.now() - entry.startedAt);
 
-        const brief = toolBrief(evt.arguments);
+        const canExpand = !entry.meta.compact || entry.phase === 'error' || entry.phase === 'denied';
+        entry.item.classList.toggle('no-expand', !canExpand);
+        if (!canExpand) entry.item.classList.remove('open');
+
+        const brief = toolBrief(evt.arguments, name);
         const briefEl = entry.item.querySelector('.proc-brief');
-        if (briefEl) briefEl.textContent = brief ? `· ${brief}` : '';
+        if (briefEl) briefEl.textContent = brief;
 
         const bodyEl = entry.item.querySelector('.proc-detail');
         bodyEl.innerHTML = '';
@@ -681,11 +704,30 @@
   function formatMaybeJSON(s) { try { return JSON.stringify(JSON.parse(s), null, 2); } catch { return s; } }
 
   // 过程卡片只给摘要：折叠时靠一句话说明「对谁做了什么」，展开后也不铺开整段参数/输出原文。
-  function toolBrief(args) {
+  function toolBrief(args, name) {
     if (!args) return '';
     let obj;
     try { obj = JSON.parse(args); } catch { return ''; }
     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return '';
+    if ((name === 'move_file' || name === 'copy_file') && typeof obj.source === 'string' && typeof obj.destination === 'string') {
+      const s = `${obj.source.trim()} → ${obj.destination.trim()}`;
+      return s.length > 48 ? s.slice(0, 48) + '…' : s;
+    }
+    if (name === 'multi_edit' && Array.isArray(obj.files) && obj.files.length > 0) {
+      if (obj.files.length === 1 && typeof obj.files[0]?.path === 'string') {
+        return obj.files[0].path.trim().slice(0, 48);
+      }
+      return `${obj.files.length} files`;
+    }
+    if (name === 'read_file' && typeof obj.path === 'string' && obj.path.trim()) {
+      const p = obj.path.trim();
+      if (obj.start_line || obj.end_line) {
+        const range = `${obj.start_line || 1}-${obj.end_line || ''}`;
+        const s = `${p}:${range}`;
+        return s.length > 48 ? s.slice(0, 48) : s;
+      }
+      return p.slice(0, 48);
+    }
     const keys = ['path', 'file', 'file_path', 'command', 'cmd', 'url', 'query', 'pattern', 'dir', 'model', 'name', 'target'];
     for (const k of keys) {
       const v = obj[k];
@@ -1733,6 +1775,150 @@
   if (approveFastBtn) approveFastBtn.addEventListener('click', () => submitConfirm(true, false, true));
   $('btnDenyTool').addEventListener('click', () => submitConfirm(false, false));
 
+  // Ask User & Plan Approval Cards
+  function renderAskUserBar(payload) {
+    const askId = payload.ask_id || '';
+    const questions = Array.isArray(payload.questions) ? payload.questions : [];
+    if (!askId || questions.length === 0) return;
+
+    state.pendingAskId = askId;
+    state.pendingAskQuestions = questions;
+    const body = $('askUserBody');
+    body.innerHTML = '';
+
+    const hasMulti = questions.some((q) => !!q.multi_select);
+    $('askUserHint').textContent = hasMulti ? '支持多选或输入自定义回答' : '点击选项或输入自定义回答';
+
+    questions.forEach((q, qIdx) => {
+      const item = document.createElement('div');
+      item.className = 'ask-q-item';
+      item.dataset.qIdx = String(qIdx);
+
+      const title = document.createElement('div');
+      title.className = 'ask-q-title';
+      const titleText = document.createElement('span');
+      titleText.textContent = q.question || `问题 ${qIdx + 1}`;
+      const tag = document.createElement('span');
+      tag.className = 'ask-q-tag';
+      tag.textContent = q.multi_select ? '多选' : '单选';
+      title.appendChild(titleText);
+      title.appendChild(tag);
+      item.appendChild(title);
+
+      const opts = Array.isArray(q.options) ? q.options : [];
+      if (opts.length > 0) {
+        const optWrap = document.createElement('div');
+        optWrap.className = 'ask-options';
+        opts.forEach((optText) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'ask-option';
+          btn.textContent = optText;
+          btn.addEventListener('click', () => {
+            if (q.multi_select) {
+              btn.classList.toggle('selected');
+            } else {
+              const wasSelected = btn.classList.contains('selected');
+              optWrap.querySelectorAll('.ask-option').forEach((el) => el.classList.remove('selected'));
+              if (!wasSelected) btn.classList.add('selected');
+            }
+          });
+          optWrap.appendChild(btn);
+        });
+        item.appendChild(optWrap);
+      }
+
+      const customInput = document.createElement('input');
+      customInput.type = 'text';
+      customInput.className = 'ask-custom-input';
+      customInput.placeholder = opts.length > 0 ? '或其他补充说明（可选）' : '请输入你的回答';
+      customInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.isComposing) {
+          e.preventDefault();
+          submitAskUser(false);
+        }
+      });
+      item.appendChild(customInput);
+      body.appendChild(item);
+    });
+
+    $('askUserBar').hidden = false;
+  }
+
+  async function submitAskUser(skipped = false) {
+    const askId = state.pendingAskId;
+    const questions = state.pendingAskQuestions || [];
+    if (!askId) return;
+
+    const answers = {};
+    let hasAnyAnswer = false;
+    const items = $('askUserBody').querySelectorAll('.ask-q-item');
+    questions.forEach((q, idx) => {
+      const qKey = q.question || `问题 ${idx + 1}`;
+      if (skipped) {
+        answers[qKey] = '跳过，请按合理默认决定';
+        return;
+      }
+      const item = items[idx];
+      const selected = item ? Array.from(item.querySelectorAll('.ask-option.selected')).map((el) => el.textContent.trim()).filter(Boolean) : [];
+      const custom = item ? (item.querySelector('.ask-custom-input')?.value || '').trim() : '';
+      const combined = custom ? (selected.length > 0 ? [...selected, custom].join('、') : custom) : selected.join('、');
+      if (combined) {
+        hasAnyAnswer = true;
+        answers[qKey] = combined;
+      } else {
+        answers[qKey] = '';
+      }
+    });
+
+    if (!skipped && !hasAnyAnswer) {
+      toast('请至少选择一个选项或填写回答', 'warning');
+      return;
+    }
+
+    $('askUserBar').hidden = true;
+    state.pendingAskId = null;
+    state.pendingAskQuestions = [];
+    try {
+      await apiJSON('/api/ask_user', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ask_id: askId, answers }),
+      });
+    } catch (e) {
+      toast('提交回答失败: ' + e.message, 'error');
+    }
+  }
+  $('btnAskSubmit').addEventListener('click', () => submitAskUser(false));
+  $('btnAskSkip').addEventListener('click', () => submitAskUser(true));
+
+  function renderPlanApprovalBar(payload) {
+    if (!payload.plan_id) return;
+    state.pendingPlanId = payload.plan_id;
+    $('planApprovalContent').textContent = payload.plan || '';
+    $('planFeedbackInput').value = '';
+    $('planApprovalBar').hidden = false;
+  }
+
+  async function submitPlanApproval(approved) {
+    const planId = state.pendingPlanId;
+    if (!planId) return;
+    const feedback = $('planFeedbackInput').value.trim();
+    $('planApprovalBar').hidden = true;
+    state.pendingPlanId = null;
+    try {
+      await apiJSON('/api/plan/approve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ plan_id: planId, approved, feedback }),
+      });
+    } catch (e) {
+      toast('提交规划审批失败: ' + e.message, 'error');
+    }
+  }
+  $('btnPlanApprove').addEventListener('click', () => submitPlanApproval(true));
+  $('btnPlanReject').addEventListener('click', () => submitPlanApproval(false));
+
   function updateQueueUI(count) {
     state.queuedCount = count;
     $('queueStrip').hidden = count <= 0;
@@ -1745,7 +1931,12 @@
   function setBusy(busy) {
     state.busy = busy;
     $('btnStop').hidden = !busy;
-    if (!busy) { $('confirmBar').hidden = true; state.pendingConfirmId = null; state.confirmTier = ''; state.confirmReason = ''; updateQueueUI(0); }
+    if (!busy) {
+      $('confirmBar').hidden = true; state.pendingConfirmId = null; state.confirmTier = ''; state.confirmReason = '';
+      $('askUserBar').hidden = true; state.pendingAskId = null; state.pendingAskQuestions = [];
+      $('planApprovalBar').hidden = true; state.pendingPlanId = null;
+      updateQueueUI(0);
+    }
   }
   $('btnStop').addEventListener('click', () => { if (state.abortCtrl) state.abortCtrl.abort(); });
 
@@ -1810,6 +2001,10 @@
             renderPermissionUI();
             updateConfirmBar(payload);
             $('confirmBar').hidden = false;
+            break;
+          case 'ask_user': renderAskUserBar(payload); break;
+          case 'plan':
+            if (payload.phase === 'approval_required' && payload.plan_id) renderPlanApprovalBar(payload);
             break;
           case 'metrics': updateMetricsBadge(payload); break;
           case 'context': updateContextPill(payload.tokens || 0, payload.max_tokens || 24000); break;
