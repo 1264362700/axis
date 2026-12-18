@@ -18,29 +18,13 @@
 ## 2. 三层架构全景图与依赖方向
 
 ```text
-+-----------------------------------------------------------------------+
-|  上层应用层 (Presentation / Entrypoints)                                |
-|  - CLI 终端 (main.go)          : 直连 Core，REPL / 单次模式 / 斜杠命令   |
-|  - Web 服务 (cmd/web/main.go)  : 沙箱模式，暴露公网/局域网 HTTP + SSE     |
-|  - Desktop (cmd/desktop/main.go): 宿主模式，Wails v3 窗口 + 本地随机端口  |
-+-----------------------------------+-----------------------------------+
-                                    | 单向调用（仅依赖桥接层与 Core 公开 API）
-                                    v
-+-----------------------------------------------------------------------+
-|  中间桥接层 (Bridge Layer)                                             |
-|  - bootstrap/ : 装配桥（Profile 策略、依赖注入、tools_config.json 加载） |
-|  - server/    : 协议桥（HTTP REST API + SSE 事件流 + 审批通道挂起/唤醒）  |
-|  - ui/        : 资源桥（//go:embed assets/* 托管 AXIS 同源静态前端）     |
-+-----------------------------------+-----------------------------------+
-                                    | 单向调用（装配、回调挂载、工具注册）
-                                    v
-+-----------------------------------------------------------------------+
-|  底层 Core 层 (Core Engine & Capabilities)                             |
-|  - agent/     : ReAct 推理引擎、风控策略、记忆/RAG、多智能体、路由与容灾   |
-|  - tool/      : Tool 接口契约（ToolDefinition + Execute）与并发 Registry |
-|  - plugins/   : 文件沙箱、代码检索、Git 探针、命令执行、HTTP/Search/OS   |
-|  - platform/  : 跨平台 OS 适配（Windows / Darwin / Linux）与路径规范化   |
-+-----------------------------------------------------------------------+
+上层应用层 (main.go CLI | cmd/web | cmd/desktop)
+   │  单向调用（仅依赖桥接层与 Core 公开 API）
+   ▼
+中间桥接层 (bootstrap/ 装配 | server/ REST+SSE | ui/ embed.FS 同源前端)
+   │  单向调用（装配、EventBus/回调挂载、工具注册）
+   ▼
+底层 Core 层 (agent/ 引擎 | tool/ 接口 | plugins/ 插件 | platform/ OS适配)
 ```
 
 **单向依赖铁律**：上层 → 桥接层 → Core。**Core 层严禁反向导入 `bootstrap`、`server`、`ui`、`cmd` 或任何终端/HTTP/GUI 细节**。
@@ -53,13 +37,13 @@
 
 | 职责域 | 核心文件 | 关键能力说明 |
 | :--- | :--- | :--- |
-| **主体与推理循环** | `agent.go`, `exec.go`, `request.go`, `message.go`, `prompt.go`, `summarize.go`, `mention.go`, `steps.go` | `Agent` 状态机、OpenAI 兼容流式请求、ReAct 工具调用循环、上下文 Token 估算与摘要压缩、`@file` 引用展开、`TaskStep` 任务清单 |
-| **并发控制与插话** | `control.go` | 使用独立锁（`ctrlMu` / `queueMu`）管理运行中止与中途排队消息（`QueuedInput`），绝不阻塞在 `runMu` 上 |
-| **记忆、知识与演进** | `memory.go`, `rag.go`, `experience.go`, `skills.go`, `agentmd.go` | 跨轮会话持久化（`MemoryStore`）、本地知识库向量/关键词检索（`RAGStore`）、避坑经验（`ExperienceStore`）、渐进式 `SkillRegistry`、分层 `AGENT.md` 加载 |
-| **多智能体与编排** | `multiagent.go`, `pipeline.go` | 子智能体派发（`SubAgentTool`，独立 180s 超时）与多阶段流水线编排 |
-| **多模型路由与容灾** | `router.go`, `models.go` | 多模型端点映射（`ModelEndpoint`）、健康探测与自动故障转移（`ModelRouter` / `EnableModelFailover`） |
-| **四级风控与审计** | `policy.go`, `audit.go` | 按“工具 + 参数作用域”判定风险等级（`L0_SAFE` ~ `L3_FORBIDDEN`），配合三种权限模式（`readonly` / `ask` / `auto`）执行拦截与审计日志 |
-| **稳定性与可观测** | `checkpoint.go`, `dryrun.go`, `toolcache.go`, `tooldiscovery.go`, `metrics.go`, `trace.go`, `mcp.go` | 会话时间旅行快照/回退/分叉；写操作预演暂存（`DryRunManager`）；L0 只读缓存（写自动失效）；超阈值按需工具发现；指标统计与 JSONL 轨迹；MCP 客户端 |
+| **主体与推理循环** | `agent.go`, `exec.go`, `request.go`, `message.go`, `prompt.go`, `summarize.go`, `mention.go`, `steps.go` | `Agent` 状态机、OpenAI 兼容流式请求、ReAct 循环（默认 `MaxStep=0` 不限步数 + `AdaptiveSteps` + Doom Loop 三振熔断）、Token 估算与摘要压缩、`@file` 展开、`TaskStep` |
+| **并发控制与事件总线** | `control.go`, `events.go` | 独立锁（`ctrlMu`/`queueMu`）管理运行中止与中途排队（`QueuedInput`），并发安全且带 panic 隔离的 `EventBus`（`Subscribe`） |
+| **记忆、知识与演进** | `memory.go`, `rag.go`, `experience.go`, `skills.go`, `agentmd.go` | 路径安全会话持久化（`MemoryStore`）、并发安全 `RAGStore`（Embedding/TF-IDF）、跨会话避坑经验（`ExperienceStore`）、渐进式 `SkillRegistry`、分层 `AGENT.md` |
+| **多智能体与编排** | `multiagent.go`, `pipeline.go` | 子智能体派发（`SubAgentTool`，可配 `SubAgentMaxStep`）与有向无环图质检流水线（`RunPipeline`，支持审稿打回自动返工） |
+| **多模型路由与容灾** | `router.go`, `models.go` | 多模型端点映射（`ModelEndpoint`）、健康探测、冷却熔断与自动故障转移（`ModelRouter` / `EnableModelFailover`） |
+| **四级风控与审计** | `policy.go`, `audit.go` | 四级风险判定（`L0_SAFE` ~ `L3_FORBIDDEN`）+ 三种权限模式，密钥自动脱敏与 5MB 轮转 `audit.jsonl` |
+| **稳定性与可观测** | `checkpoint.go`, `dryrun.go`, `toolcache.go`, `tooldiscovery.go`, `metrics.go`, `trace.go`, `mcp.go` | 时间旅行快照/回退/分叉/Diff；预演沙箱（`DryRunManager`，`CommitStaged` 受只读与 L3 保护）；L0 缓存；按需工具发现；指标与轨迹；MCP 客户端（`Agent.Close()` 优雅回收） |
 
 ### 3.2 `tool/` 工具抽象层
 
@@ -79,11 +63,11 @@
 
 ### 3.5 Core 对外回调契约
 
-Core 通过以下回调将事件与交互权交给上层或桥接层：
-- **流式与状态**：`OnReasoningChunk`、`OnStepsUpdate`、`OnRunStateChange`、`OnModelFailover`、`OnTraceEvent`
-- **工具与队列**：`OnToolEvent(call, phase, result)`（`start` / `confirm` / `denied` / `done` / `error`）、`OnInputInjected`、`OnQueueChange`
-- **风险审批**：`OnToolConfirm` / `OnToolConfirmWithContext`（阻塞等待用户确认或上下文取消）
-- **环境绑定**：`ChangeWorkDir`、`UndoLastFileChange`（由 `bootstrap` 绑定到插件实例）
+Core 通过统一事件总线与决策/环境回调将交互权交给上层或桥接层：
+- **统一事件总线（推荐）**：`ag.Subscribe(func(ev Event))` 订阅全部通知事件（`reasoning`、`tool`、`steps`、`run_state`、`queue`、`input_injected`、`failover`、`trace`），内部独立 `recover()` 隔离。
+- **传统通知回调（向后兼容）**：`OnReasoningChunk`、`OnStepsUpdate`、`OnRunStateChange`、`OnModelFailover`、`OnTraceEvent`、`OnToolEvent`、`OnInputInjected`、`OnQueueChange`。
+- **阻塞决策 Hook**：`OnToolConfirmWithContext` / `OnToolConfirm`（审批阻塞，支持中断立即唤醒）、`OnStepBudgetReached`（显式步数耗尽时动态续期）。
+- **环境与生命周期**：`ChangeWorkDir`、`UndoLastFileChange`、`Agent.Close()`（优雅回收外部 MCP 子进程）。
 
 ---
 
@@ -100,7 +84,7 @@ Core 通过以下回调将事件与交互权交给上层或桥接层：
 | `desktop` | `DesktopOptions()` | 全机路径 (`true`) | 允许 (`true`) | 注册 | `cmd/desktop` |
 | `host` | `HostOptions()` | 全机路径 (`true`) | 允许 (`true`) | 注册 | 通用兼容别名 |
 
-- **组件初始化**：统一装配 `EnableMemory`、`EnableRAG`、`EnableMCP`（读取 `MCP_COMMAND` / `MCP_ARGS`）、`EnableMultiAgent`、`EnableSkills`、`EnableExperiences` 与 `EnableModelFailover(60s)`。
+- **组件初始化**：统一装配 `EnableMemory`、`EnableRAG`、`EnableMCP`（读取 `MCP_COMMAND` / `MCP_ARGS`）、`EnableMultiAgent`、`EnableSkills`、`EnableExperiences` 与 `EnableModelFailover(60s)`，并在装配完成输出 `[SECURITY]` 权限边界声明日志。
 - **工具热配置（`tools_config.json`）**：按 `TOOLS_CONFIG` 环境变量 → `<workDir>/tools_config.json` → `~/.goagent/tools_config.json` 顺序加载，支持 `disabled`（跳过注册）与 `risky`（覆盖默认高风险名单）。
 
 ### 4.2 协议桥：`server/`（`server.go`, `fs.go`, `bridge.go`）
@@ -118,7 +102,7 @@ Core 通过以下回调将事件与交互权交给上层或桥接层：
   - **时间旅行与预演沙箱**：`GET/POST /api/checkpoints`、`POST /api/checkpoints/restore|fork`、`GET/POST /api/dryrun`、`POST /api/dryrun/commit|discard`
   - **宿主能力桥（三端统一）**：`GET /api/native/ping`、`POST /api/native/call`。由 `server.WithHost(h)` 包装 `s.Handler()` 提供，**不在 `server.go` 的路由表里**，不侵入基础协议。Desktop 注入 `cmd/desktop/native_bridge.go` 的 `desktopHost`（Wails 窗控 + 原生目录选择），Web 注入 `server.NoopHost{}`。ping 恒 200 返回 `{"native": bool}`——Web 端也有该端点但为 `false`，前端不再靠 404 猜能力；call 的业务失败返回 `200 + {"ok":false,"error"}`。
 - **SSE 事件桥接机制**：
-  - `handleChatStream` 在请求期间临时挂载 Agent 回调，并在结束时通过 `defer` 还原与清理排队输入。
+  - `handleChatStream` 通过 `s.agent.Subscribe(...)` 统一订阅 `EventBus` 事件（并在结束时 `defer unsub()`），同时挂载 `OnToolConfirmWithContext` 使 `Interrupt`/`Steer` 能即时唤醒阻塞中的审批。
   - 推送标准事件：`chunk`、`reasoning`、`tool`、`fs_changed`、`confirm`、`steps`、`injected`、`failover`、`metrics`、`context`、`error`、`done`。
   - **审批挂起/唤醒**：触发 `OnToolConfirm` 时生成 `confirm_id` 并在 `confirms` map 注册 channel，向前端发送 `confirm` 事件；阻塞等待 `POST /api/confirm` 唤醒（2 分钟超时或客户端断开自动取消）。
 
@@ -139,7 +123,7 @@ Core 通过以下回调将事件与交互权交给上层或桥接层：
 
 **三端桥接挂载**：`server.WithHost(h)` 是宿主能力的统一入口——Web 挂 `server.NoopHost{}`（`native=false`，call 返回明确错误而非 404），Desktop 挂 `desktopHost`（Wails 原生能力，窗口创建后以带锁延迟注入宿主引用），CLI 无前端不注入。三端共用同一套 `/api/native/*` 端点语义，前端 `HostBridge` 只按 `native` 字段经 `Platform.cap` 点亮 `data-cap` 槽位，业务代码里没有散落的 `if (desktop)`。
 
-**CLI 常用斜杠命令**：`/cd`、`/mode`、`/model`、`/undo`、`/rewind`、`/diff`、`/steps`、`/audit`、`/new`、`/clear`、`/list`、`/load`、`/delete`、`/tools`、`/stats`、`/rag`、`/health`、`/lessons`、`/checkpoint`、`/checkpoints`、`/restore`、`/fork`、`/cache`、`/dryrun`、`/staged`、`/commit`、`/discard`、`/help`。
+- **CLI 斜杠命令**（详情见 `README.md`）：`/cd`、`/mode`、`/model`、`/health`、`/lessons`、`/checkpoint`、`/checkpoints`、`/restore`、`/fork`、`/cache`、`/dryrun`、`/staged`、`/commit`、`/discard`、`/undo`、`/rewind`、`/diff`、`/steps`、`/audit`、`/tools`、`/stats`、`/rag`、`/new`、`/clear`、`/list`、`/load`、`/delete`、`/help`。
 
 ---
 
@@ -162,13 +146,15 @@ Core 通过以下回调将事件与交互权交给上层或桥接层：
 
 ## 7. 开发与扩展指南（AI Agent 与贡献者守则）
 
-### 7.1 架构红线
+### 7.1 架构红线（新窗口开发必读）
 1. **严守单向依赖**：`agent/`、`tool/`、`plugins/`、`platform/` 严禁引用 `bootstrap`、`server`、`ui`、`cmd`。
-2. **Core 零端侧耦合**：新增内核能力不得在 `agent/` 中写死 `fmt.Print`、HTTP 响应或 GUI 弹窗，必须通过回调字段或结构化返回值对外暴露。
-3. **严禁绕过风控边界**：不得擅自降低 `L2_CRITICAL` / `L3_FORBIDDEN` 的拦截级别，也不得在 Web Profile 中默认开启 `AllowShell` 或 `UnrestrictedFS`。
-4. **工具统一通过 `bootstrap` 装配**：所有新插件实现 `tool.Tool` 后，需在 `bootstrap.NewAgent` 注册并遵守 `isHostProfile` 与 `toolsCfg.IsDisabled` 检查。
-5. **保持 Web / Desktop 同源**：前端功能与样式变更统一落在 `ui/assets/`，不要为 Desktop 单独分叉前端代码。
-6. **维护 `AGENT.md` 上限**：本文件由 `agent/agentmd.go` 自动载入，需严格控制在 `12000` 字符以内。
+2. **Core 零端侧耦合**：新增内核能力不得在 `agent/` 中写死 `fmt.Print`、HTTP 响应或 GUI 弹窗，必须通过 `EventBus`、决策回调或结构化返回值对外暴露。
+3. **交互语法归属端侧/桥接层**：`/` 斜杠命令解析、终端渲染与 HTTP/SSE 协议转换严禁进入 `agent/` Core；Core 只提供强类型 Go API。
+4. **严禁绕过风控边界**：不得擅自降低 `L2_CRITICAL` / `L3_FORBIDDEN` 的拦截级别（含 `DryRun.CommitStaged` 必须遵守 `PermissionReadOnly` 与 `L3_FORBIDDEN`），也不得在 Web Profile 中默认开启 `AllowShell` 或 `UnrestrictedFS`。
+5. **工具统一通过 `bootstrap` 装配**：所有新插件实现 `tool.Tool` 后，需在 `bootstrap.NewAgent` 注册并遵守 `isHostProfile` 与 `toolsCfg.IsDisabled` 检查。
+6. **并发与资源生命周期纪律**：共享状态必须加锁（如 `RAGStore`、`EventBus`），外部进程/句柄统一纳入 `Agent.Close()` 回收，持久化 ID 必须做安全字符校验防路径穿越，审计/轨迹日志写入前必须脱敏。
+7. **保持 Web / Desktop 同源**：前端功能与样式变更统一落在 `ui/assets/`，不要为 Desktop 单独分叉前端代码。
+8. **维护 `AGENT.md` 上限**：本文件由 `agent/agentmd.go` 自动载入，需严格控制在 `12000` 字符以内。
 
 ### 7.2 常见扩展路径
 - **新增工具插件**：在 `plugins/` 实现 `tool.Tool` → 在 `agent/policy.go` 补充风险判定（如有写/执行副作用）→ 在 `bootstrap/bootstrap.go` 注册。
