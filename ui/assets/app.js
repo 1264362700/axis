@@ -292,40 +292,88 @@
     });
   }
 
+  // 过程时间线：思考 / 工具调用 / 模型重试 统一收进「已完成 · 用时」折叠块
+  const PROC_ICONS = {
+    terminal: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 17l6-5-6-5"/><path d="M12 19h8"/></svg>',
+    search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>',
+    file: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>',
+    edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>',
+    folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+    globe: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 0 1 0 18a14 14 0 0 1 0-18z"/></svg>',
+    wrench: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>',
+    bulb: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18h6"/><path d="M10 22h4"/><path d="M12 2a7 7 0 0 0-4 12.7V16h8v-1.3A7 7 0 0 0 12 2z"/></svg>',
+    retry: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>',
+    check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>',
+    alert: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4"/><path d="M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>',
+    stop: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
+  };
+
+  const TOOL_META = {
+    run_command: { label: '执行了命令', icon: 'terminal' },
+    grep_search: { label: '搜索了代码', icon: 'search' },
+    find_files: { label: '查找了文件', icon: 'search' },
+    search: { label: '搜索了内容', icon: 'search' },
+    list_dir: { label: '查看了目录', icon: 'folder' },
+    read_file: { label: '读取了文件', icon: 'file' },
+    file_info: { label: '查看了文件信息', icon: 'file' },
+    write_file: { label: '写入了文件', icon: 'edit' },
+    edit_file: { label: '编辑了文件', icon: 'edit' },
+    delete_file: { label: '删除了文件', icon: 'edit' },
+    mkdir: { label: '创建了目录', icon: 'folder' },
+    http_get: { label: '请求了网页', icon: 'globe' },
+    git_inspect: { label: '检查了 Git 仓库', icon: 'terminal' },
+    sys_inspect: { label: '检查了系统信息', icon: 'terminal' },
+    clipboard: { label: '访问了剪贴板', icon: 'file' },
+    open_target: { label: '打开了链接', icon: 'globe' },
+    Calculator: { label: '进行了计算', icon: 'wrench' },
+    Time: { label: '查看了时间', icon: 'wrench' },
+    weather: { label: '查询了天气', icon: 'globe' },
+    search_tools: { label: '检索了工具', icon: 'wrench' },
+  };
+
+  function toolMeta(name) {
+    return TOOL_META[name] || { label: `调用了 ${name}`, icon: 'wrench' };
+  }
+
+  function fmtClock(ms) {
+    const total = Math.max(0, Math.round(ms / 1000));
+    if (total < 1) return '不足 1 秒';
+    const m = Math.floor(total / 60), s = total % 60;
+    return m > 0 ? `${m} 分 ${s} 秒` : `${s} 秒`;
+  }
+
+  function fmtStepDur(ms) {
+    const v = Math.max(1, Math.round(ms));
+    if (v < 1000) return `${v} 毫秒`;
+    if (v < 60000) return `${(v / 1000).toFixed(1).replace(/\.0$/, '')} 秒`;
+    return fmtClock(v);
+  }
+
+  const CHEVRON_SVG = '<svg class="step-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg>';
+
   function createAssistantTurn(promptForRetry = '') {
     hideWelcome();
     const row = document.createElement('div');
     row.className = 'msg-row assistant';
 
-    // Thinking 思考流折叠块
-    const thinking = document.createElement('div');
-    thinking.className = 'thinking-box open';
-    thinking.hidden = true;
-    thinking.innerHTML = `
-      <div class="thinking-head">
-        <span class="spinner" id="thinkSpin"></span>
-        <span class="thinking-label">思考中…</span>
-        <svg class="step-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg>
+    // 过程折叠块：执行中显示「执行中 · 已用时 x」，结束后折叠为「已完成 · 用时 x」，点击展开过程明细
+    const proc = document.createElement('div');
+    proc.className = 'proc-box';
+    proc.hidden = true;
+    proc.innerHTML = `
+      <div class="proc-head">
+        <span class="proc-ind"></span>
+        <span class="proc-title">执行中…</span>
+        ${CHEVRON_SVG}
       </div>
-      <div class="thinking-body"></div>
+      <div class="proc-body"></div>
     `;
-    thinking.querySelector('.thinking-head').addEventListener('click', () => thinking.classList.toggle('open'));
-    row.appendChild(thinking);
+    proc.querySelector('.proc-head').addEventListener('click', () => proc.classList.toggle('open'));
+    row.appendChild(proc);
 
-    // Step Timeline
-    const timeline = document.createElement('div');
-    timeline.className = 'step-timeline';
-    timeline.hidden = true;
-    timeline.innerHTML = `
-      <div class="step-summary">
-        <div class="step-summary-ind"><span class="spinner"></span></div>
-        <span class="step-summary-text">执行步骤…</span>
-        <svg class="step-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg>
-      </div>
-      <div class="step-list"></div>
-    `;
-    timeline.querySelector('.step-summary').addEventListener('click', () => timeline.classList.toggle('open'));
-    row.appendChild(timeline);
+    const procInd = proc.querySelector('.proc-ind');
+    const procTitle = proc.querySelector('.proc-title');
+    const procBody = proc.querySelector('.proc-body');
 
     const bubble = document.createElement('div');
     bubble.className = 'msg-bubble md streaming-cursor';
@@ -344,36 +392,64 @@
     maybeScrollToBottom();
 
     const stepMap = new Map();
-    let rawText = '', reasoningText = '', hasError = false;
+    let rawText = '', reasoningText = '', hasError = false, abortedByUser = false;
+    let procState = 'running', ended = false, finalMs = 0, stepSeq = 0, retryCount = 0, thinkItem = null;
     const turnStart = performance.now();
+    const elapsed = () => (ended ? finalMs : Math.max(0, Math.round(performance.now() - turnStart)));
 
-    const finishThinking = () => {
-      if (!reasoningText || thinking.dataset.done === '1') return;
-      thinking.dataset.done = '1';
-      thinking.classList.remove('open');
-      thinking.querySelector('.thinking-head').innerHTML = `
-        <span class="tool-dot"></span>
-        <span class="thinking-label">已思考 (${reasoningText.length} 字)</span>
-        <svg class="step-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg>
-      `;
+    const renderProcHead = () => {
+      if (proc.hidden) return;
+      const ms = elapsed();
+      if (procState === 'running') {
+        procInd.innerHTML = '<span class="spinner"></span>';
+        procTitle.textContent = `执行中 · 已用时 ${fmtClock(ms)}`;
+        return;
+      }
+      if (procState === 'history') {
+        proc.dataset.state = 'done';
+        procInd.innerHTML = PROC_ICONS.bulb;
+        procTitle.textContent = `思考过程 · ${reasoningText.length} 字`;
+        return;
+      }
+      const cfg = {
+        done: { cls: 'done', icon: PROC_ICONS.check, text: '已完成' },
+        error: { cls: 'error', icon: PROC_ICONS.alert, text: '执行失败' },
+        aborted: { cls: 'aborted', icon: PROC_ICONS.stop, text: '已中断' },
+      }[procState] || { cls: 'done', icon: PROC_ICONS.check, text: '已完成' };
+      proc.dataset.state = cfg.cls;
+      procInd.innerHTML = cfg.icon;
+      procTitle.textContent = `${cfg.text} · 用时 ${fmtClock(ms)}`;
     };
 
-    const updateTimelineSummary = () => {
-      const items = Array.from(stepMap.values());
-      if (items.length === 0) return;
-      timeline.hidden = false;
-      const running = items.find((it) => it.phase === 'start' || it.phase === 'confirm');
-      const hasErr = items.some((it) => it.phase === 'error' || it.phase === 'denied');
-      const ind = timeline.querySelector('.step-summary-ind');
-      const txt = timeline.querySelector('.step-summary-text');
-      if (running) {
-        ind.innerHTML = '<span class="spinner"></span>';
-        txt.textContent = `正在执行 ${running.name}… (${items.length} 步)`;
-      } else {
-        const totalMs = Math.max(1, Math.round(performance.now() - turnStart));
-        ind.innerHTML = `<span class="tool-dot ${hasErr ? 'error' : ''}"></span>`;
-        txt.textContent = `已执行 ${items.length} 个步骤 · ${totalMs} ms`;
+    const showProc = () => {
+      if (!proc.hidden) return;
+      proc.hidden = false;
+      proc.classList.add('open');
+      renderProcHead();
+    };
+
+    const tickTimer = setInterval(() => { if (procState === 'running') renderProcHead(); }, 1000);
+
+    const finalize = (kind) => {
+      if (ended) return;
+      finishThinking();
+      ended = true;
+      finalMs = Math.max(0, Math.round(performance.now() - turnStart));
+      procState = kind;
+      clearInterval(tickTimer);
+      if (!proc.hidden) {
+        proc.classList.remove('open');
+        renderProcHead();
       }
+    };
+
+    const finishThinking = () => {
+      if (!thinkItem || thinkItem.dataset.done === '1') return;
+      thinkItem.dataset.done = '1';
+      thinkItem.classList.remove('open');
+      thinkItem.querySelector('.proc-icon').innerHTML = PROC_ICONS.bulb;
+      thinkItem.querySelector('.proc-label').textContent = `已思考 (${reasoningText.length} 字)`;
+      if (procState === 'running') renderProcHead();
     };
 
     const streamer = createSmoothStreamer(
@@ -387,10 +463,12 @@
         maybeScrollToBottom();
       },
       () => {
+        if (hasError) return;
         finishThinking();
         bubble.classList.remove('streaming-cursor');
-        if (!rawText && !reasoningText && stepMap.size === 0 && !hasError) { row.remove(); return; }
-        if (rawText && !hasError) actions.hidden = false;
+        if (!rawText && !reasoningText && stepMap.size === 0 && retryCount === 0) { clearInterval(tickTimer); row.remove(); return; }
+        if (rawText) actions.hidden = false;
+        finalize(abortedByUser ? 'aborted' : 'done');
       }
     );
 
@@ -402,21 +480,54 @@
 
     return {
       pushReasoning(chunk) {
-        if (!chunk) return;
-        thinking.hidden = false;
+        if (!chunk || ended) return;
         reasoningText += chunk;
-        thinking.querySelector('.thinking-body').textContent = reasoningText;
+        if (!thinkItem) {
+          thinkItem = document.createElement('div');
+          thinkItem.className = 'proc-item proc-think open';
+          thinkItem.innerHTML = `
+            <div class="proc-item-head">
+              <span class="proc-icon"><span class="spinner"></span></span>
+              <span class="proc-label">思考中…</span>
+              ${CHEVRON_SVG}
+            </div>
+            <div class="proc-detail proc-think-body"></div>
+          `;
+          thinkItem.querySelector('.proc-item-head').addEventListener('click', (e) => { e.stopPropagation(); thinkItem.classList.toggle('open'); });
+          procBody.appendChild(thinkItem);
+        }
+        thinkItem.querySelector('.proc-think-body').textContent = reasoningText;
+        showProc();
         maybeScrollToBottom();
       },
       setStaticReasoning(full) {
         if (!full) return;
-        thinking.hidden = false;
         reasoningText = full;
-        thinking.querySelector('.thinking-body').textContent = full;
-        finishThinking();
+        ended = true;
+        clearInterval(tickTimer);
+        procState = 'history';
+        thinkItem = document.createElement('div');
+        thinkItem.className = 'proc-item proc-think open';
+        thinkItem.dataset.done = '1';
+        thinkItem.innerHTML = `
+          <div class="proc-item-head">
+            <span class="proc-icon">${PROC_ICONS.bulb}</span>
+            <span class="proc-label">已思考 (${full.length} 字)</span>
+            ${CHEVRON_SVG}
+          </div>
+          <div class="proc-detail proc-think-body"></div>
+        `;
+        thinkItem.querySelector('.proc-think-body').textContent = full;
+        thinkItem.querySelector('.proc-item-head').addEventListener('click', (e) => { e.stopPropagation(); thinkItem.classList.toggle('open'); });
+        procBody.appendChild(thinkItem);
+        proc.hidden = false;
+        proc.classList.remove('open');
+        renderProcHead();
       },
       pushChunk(chunk) { streamer.push(chunk); },
       setStaticText(full) {
+        ended = true;
+        clearInterval(tickTimer);
         rawText = full || '';
         bubble.classList.remove('streaming-cursor');
         bubble.innerHTML = renderMarkdown(rawText, false);
@@ -424,8 +535,10 @@
         maybeScrollToBottom();
       },
       setError(msg) {
+        if (hasError) return;
         hasError = true;
         streamer.abort();
+        finalize('error');
         row.className = 'msg-row error';
         bubble.classList.remove('md', 'streaming-cursor');
         bubble.textContent = msg;
@@ -433,37 +546,48 @@
         maybeScrollToBottom(true);
       },
       finish() { streamer.end(); },
-      abort() { streamer.abort(); },
+      abort() { abortedByUser = true; streamer.abort(); },
       upsertTool(evt) {
+        if (ended) return;
         finishThinking();
-        const key = evt.id || evt.name;
-        let entry = stepMap.get(key);
+        const name = evt.name || 'tool';
+        const key = evt.id || '';
+        let entry = key ? stepMap.get(key) : null;
+        if (!entry && !key) {
+          for (const cand of stepMap.values()) {
+            if (cand.name === name && (cand.phase === 'start' || cand.phase === 'confirm')) { entry = cand; break; }
+          }
+        }
         if (!entry) {
+          const uid = key || `${name}#${++stepSeq}`;
+          const meta = toolMeta(name);
           const item = document.createElement('div');
-          item.className = 'step-item';
+          item.className = 'proc-item proc-tool';
           item.innerHTML = `
-            <div class="step-item-head">
-              <div class="step-ind"><span class="spinner"></span></div>
-              <span class="tool-name"></span>
-              <span class="step-dur"></span>
+            <div class="proc-item-head">
+              <span class="proc-icon">${PROC_ICONS[meta.icon] || PROC_ICONS.wrench}</span>
+              <span class="proc-label"></span>
+              <span class="proc-dur"></span>
+              ${CHEVRON_SVG}
             </div>
-            <div class="step-item-body"></div>
+            <div class="proc-detail"></div>
           `;
-          item.querySelector('.step-item-head').addEventListener('click', () => item.classList.toggle('open'));
-          timeline.querySelector('.step-list').appendChild(item);
-          entry = { item, name: evt.name || 'tool', phase: 'start', startedAt: performance.now() };
-          stepMap.set(key, entry);
+          item.querySelector('.proc-label').textContent = meta.label;
+          item.querySelector('.proc-item-head').addEventListener('click', (e) => { e.stopPropagation(); item.classList.toggle('open'); });
+          procBody.appendChild(item);
+          entry = { item, name, phase: 'start', startedAt: performance.now() };
+          stepMap.set(uid, entry);
         }
         entry.phase = evt.phase || 'start';
-        const ind = entry.item.querySelector('.step-ind');
-        if (entry.phase === 'start' || entry.phase === 'confirm') ind.innerHTML = '<span class="spinner"></span>';
-        else ind.innerHTML = `<span class="tool-dot ${entry.phase === 'done' ? '' : entry.phase}"></span>`;
+        const durEl = entry.item.querySelector('.proc-dur');
+        entry.item.classList.remove('error', 'denied');
+        if (entry.phase === 'start') durEl.textContent = '执行中';
+        else if (entry.phase === 'confirm') durEl.textContent = '待审批';
+        else if (entry.phase === 'denied') { entry.item.classList.add('denied'); durEl.textContent = '已拒绝'; }
+        else if (entry.phase === 'error') { entry.item.classList.add('error'); durEl.textContent = '失败'; }
+        else durEl.textContent = fmtStepDur(performance.now() - entry.startedAt);
 
-        entry.item.querySelector('.tool-name').textContent = entry.name;
-        const durMap = { start: '执行中', confirm: '待审批', denied: '已拒绝', done: `${Math.max(1, Math.round(performance.now() - entry.startedAt))} ms`, error: '失败' };
-        entry.item.querySelector('.step-dur').textContent = durMap[entry.phase] || entry.phase;
-
-        const bodyEl = entry.item.querySelector('.step-item-body');
+        const bodyEl = entry.item.querySelector('.proc-detail');
         bodyEl.innerHTML = '';
         if (evt.arguments) {
           const argPre = document.createElement('div');
@@ -487,7 +611,32 @@
             bodyEl.appendChild(document.createTextNode('输出:\n' + evt.detail));
           }
         }
-        updateTimelineSummary();
+        showProc();
+        renderProcHead();
+        maybeScrollToBottom();
+      },
+      pushRetry(evt) {
+        if (ended || !evt) return;
+        finishThinking();
+        retryCount++;
+        const from = evt.from_model || '', to = evt.to_model || '';
+        const rawReason = String(evt.reason || '');
+        const reason = rawReason.split('\n')[0].trim();
+        const rows = [];
+        if (from || to) rows.push(`<div class="proc-sub">切换模型: <code>${escapeHtml(from || '?')}</code> → <code>${escapeHtml(to || '?')}</code></div>`);
+        if (reason) rows.push(`<div class="proc-sub">失败原因: <span title="${escapeHtml(rawReason)}">${escapeHtml(reason.length > 180 ? reason.slice(0, 180) + '…' : reason)}</span></div>`);
+        const item = document.createElement('div');
+        item.className = 'proc-item proc-retry';
+        item.innerHTML = `
+          <div class="proc-item-head">
+            <span class="proc-icon">${PROC_ICONS.retry}</span>
+            <span class="proc-label">已重试模型请求</span>
+          </div>
+          ${rows.join('')}
+        `;
+        procBody.appendChild(item);
+        showProc();
+        renderProcHead();
         maybeScrollToBottom();
       },
     };
@@ -1092,6 +1241,7 @@
           case 'reasoning': if (payload.text) currentTurn.pushReasoning(payload.text); break;
           case 'chunk': if (payload.text) currentTurn.pushChunk(payload.text); break;
           case 'tool': currentTurn.upsertTool(payload); break;
+          case 'failover': currentTurn.pushRetry(payload); break;
           case 'steps': renderLiveSteps(payload.steps || []); break;
           case 'fs_changed': loadChanges(); loadFileTree(); loadWorkspaceFiles(); break;
           case 'injected':
