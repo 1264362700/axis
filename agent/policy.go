@@ -3,6 +3,7 @@ package agent
 import (
 	"agent/platform"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -215,6 +216,22 @@ func EvaluateToolPolicy(workDir string, call ToolCall, customRisky map[string]bo
 			}
 		}
 		return PolicyDecision{Tier: RiskL0Safe, Reason: "读取系统剪贴板"}
+
+	case "run_skill_script":
+		skillName := strings.TrimSpace(strArg(args, "name"))
+		script := strings.TrimSpace(strArg(args, "script"))
+		if strings.Contains(script, "..") || filepath.IsAbs(script) {
+			return PolicyDecision{
+				Tier:   RiskL3Forbidden,
+				Reason: "禁止通过路径穿越或绝对路径执行技能脚本",
+			}
+		}
+		return PolicyDecision{
+			Tier:              RiskL1Elevated,
+			Reason:            fmt.Sprintf("执行技能脚本 %s/%s", skillName, script),
+			AllowSessionTrust: true,
+			ScopeKey:          "run_skill_script:" + skillName,
+		}
 	}
 
 	if customRisky != nil && customRisky[name] {

@@ -22,6 +22,7 @@ var defaultDiscoveryCoreTools = []string{
 	"run_command",
 	"update_steps",
 	"load_skill",
+	"run_skill_script",
 	"search_tools",
 	"remember_lesson",
 	"recall_lessons",
