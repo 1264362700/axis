@@ -1233,7 +1233,12 @@
       if (btn) { btn.disabled = true; btn.textContent = '获取中…'; }
       try {
         const data = await apiJSON('/api/models/remote');
-        this.data.remote = data.models || [];
+        // 兼容两种后端：返回模型 ID 字符串数组，或返回 {id,name,owned_by} 对象数组。
+        this.data.remote = (data.models || []).map((m) => (
+          typeof m === 'string'
+            ? { id: m }
+            : { id: (m && m.id) || '', name: (m && m.name) || '', owned_by: (m && m.owned_by) || '' }
+        )).filter((m) => m.id);
         this.data.filter = '';
         this.render();
         toast(`获取到 ${this.data.remote.length} 个服务端模型`, 'success');

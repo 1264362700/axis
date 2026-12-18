@@ -423,15 +423,15 @@ func TestRemoteModelsEndpoint(t *testing.T) {
 		t.Fatalf("GET /api/models/remote returned %d: %s", rec.Code, rec.Body.String())
 	}
 	var body struct {
-		Models  []agent2.RemoteModel `json:"models"`
-		Current string               `json:"current"`
-		Local   []string             `json:"local"`
-		Count   int                  `json:"count"`
+		Models  []string `json:"models"`
+		Current string   `json:"current"`
+		Local   []string `json:"local"`
+		Count   int      `json:"count"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatalf("invalid json: %v", err)
 	}
-	if body.Count != 2 || len(body.Models) != 2 || body.Models[0].ID != "remote-a" || body.Current != "remote-a" {
+	if body.Count != 2 || len(body.Models) != 2 || body.Models[0] != "remote-a" || body.Current != "remote-a" {
 		t.Fatalf("unexpected payload: %+v", body)
 	}
 
