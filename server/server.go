@@ -42,6 +42,18 @@ type confirmEntry struct {
 type fastL1Granter interface{ GrantFastL1ForSession() }
 type fastL1Checker interface{ IsFastL1Granted() bool }
 
+// 模型管理增强能力同样通过可选接口探测：Core 尚未合入这些 API 时（如当前分支），
+// 桥接层仍可正常编译运行，并降级到现有的 FetchRemoteModels + AddModel 组合。
+type modelSyncer interface {
+	SyncRemoteModels(ctx context.Context) ([]string, error)
+}
+type modelFetcherFrom interface {
+	FetchRemoteModelsFrom(ctx context.Context, baseURL, apiKey string) ([]string, error)
+}
+type modelStoreEnabler interface {
+	EnableModelStore(path string) error
+}
+
 // fastL1Granted 查询核心当前会话是否已一键放行全部 L1_ELEVATED 非高危操作。
 func (s *Server) fastL1Granted() bool {
 	if c, ok := any(s.agent).(fastL1Checker); ok {
@@ -102,6 +114,9 @@ type Server struct {
 	sessArchived   map[string]bool
 	sessMetaLoaded bool
 	sessMetaFile   string // 仅测试注入：覆盖默认的 axis/sessions_meta.json 路径
+
+	// 模型持久化是否启用：桥接层记录，Core 的 EnableModelStore 合入后由 POST /api/models/store 点亮。
+	modelStoreOn atomic.Bool
 }
 
 // New 创建统一服务实例，mode 通常为 "web" 或 "desktop"。
@@ -139,6 +154,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/models/add", s.handleModelsAdd)
 	mux.HandleFunc("POST /api/models/remove", s.handleModelsRemove)
 	mux.HandleFunc("GET /api/models/remote", s.handleRemoteModels)
+	mux.HandleFunc("POST /api/models/sync", s.handleModelsSync)
+	mux.HandleFunc("POST /api/models/fetch", s.handleModelsFetchFrom)
+	mux.HandleFunc("POST /api/models/store", s.handleModelsStore)
 	mux.HandleFunc("GET /api/permissions", s.handlePermissionsGet)
 	mux.HandleFunc("POST /api/permissions", s.handlePermissionsSet)
 	mux.HandleFunc("GET /api/sessions", s.handleListSessions)
@@ -210,6 +228,7 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 		"context_tokens":     s.agent.EstimateContextTokens(),
 		"max_context_tokens": s.agent.MaxContextTokens,
 		"dry_run":            s.agent.IsDryRun(),
+		"model_store":        s.modelStoreOn.Load(),
 		"staged_count":       len(s.agent.ListStaged()),
 		"cache_stats":        s.agent.ToolCacheStats(),
 	})
@@ -221,9 +240,10 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleModelsGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"current":   s.agent.Model,
-		"models":    s.agent.GetModels(),
-		"endpoints": s.agent.GetModelEndpoints(),
+		"current":    s.agent.Model,
+		"models":     s.agent.GetModels(),
+		"endpoints":  s.agent.GetModelEndpoints(),
+		"persistent": s.modelStoreOn.Load(),
 	})
 }
 
@@ -298,10 +318,113 @@ func (s *Server) handleRemoteModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"models":  items,
-		"current": s.agent.Model,
-		"local":   s.agent.GetModels(),
-		"count":   len(items),
+		"models":     items,
+		"current":    s.agent.Model,
+		"local":      s.agent.GetModels(),
+		"count":      len(items),
+		"persistent": s.modelStoreOn.Load(),
+	})
+}
+
+// syncModels 把远端可用模型增量并入本地可选列表。
+// Core 合入 SyncRemoteModels 后走核心实现（含自动落盘）；未合入时降级为 FetchRemoteModels + AddModel。
+func (s *Server) syncModels(ctx context.Context) ([]string, error) {
+	if c, ok := any(s.agent).(modelSyncer); ok {
+		return c.SyncRemoteModels(ctx)
+	}
+	items, err := s.agent.FetchRemoteModels(ctx)
+	if err != nil {
+		return nil, err
+	}
+	local := make(map[string]bool, 8)
+	for _, m := range s.agent.GetModels() {
+		local[m] = true
+	}
+	added := make([]string, 0, len(items))
+	for _, it := range items {
+		id := strings.TrimSpace(it.ID)
+		if id == "" || local[id] {
+			continue
+		}
+		if err := s.agent.AddModel(agent2.ModelEndpoint{Model: id}); err != nil {
+			continue
+		}
+		local[id] = true
+		added = append(added, id)
+	}
+	return added, nil
+}
+
+// handleModelsSync 拉取远端模型并增量并入可选列表（不切换当前模型）。
+func (s *Server) handleModelsSync(w http.ResponseWriter, r *http.Request) {
+	added, err := s.syncModels(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":         true,
+		"added":      len(added),
+		"synced":     added,
+		"models":     s.agent.GetModels(),
+		"current":    s.agent.Model,
+		"persistent": s.modelStoreOn.Load(),
+	})
+}
+
+// handleModelsFetchFrom 从指定端点拉取模型列表（不改当前生效端点），需 Core 提供 FetchRemoteModelsFrom。
+// API Key 只在本次请求内使用，绝不回显到响应或写入日志。
+func (s *Server) handleModelsFetchFrom(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		BaseURL string `json:"base_url"`
+		APIKey  string `json:"api_key"`
+	}
+	if err := readJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	base := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
+	low := strings.ToLower(base)
+	if !strings.HasPrefix(low, "http://") && !strings.HasPrefix(low, "https://") {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "接口地址必须以 http:// 或 https:// 开头"})
+		return
+	}
+	c, ok := any(s.agent).(modelFetcherFrom)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "当前核心未提供指定端点拉取能力（FetchRemoteModelsFrom）"})
+		return
+	}
+	items, err := c.FetchRemoteModelsFrom(r.Context(), base, strings.TrimSpace(req.APIKey))
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"models":   items,
+		"count":    len(items),
+		"base_url": base,
+		"current":  s.agent.Model,
+		"local":    s.agent.GetModels(),
+	})
+}
+
+// handleModelsStore 启用 Core 的模型持久化（仅允许默认路径 ~/.goagent/models.json，不接受任意路径）。
+func (s *Server) handleModelsStore(w http.ResponseWriter, r *http.Request) {
+	c, ok := any(s.agent).(modelStoreEnabler)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "当前核心未提供模型持久化能力（EnableModelStore）"})
+		return
+	}
+	if err := c.EnableModelStore(""); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	s.modelStoreOn.Store(true)
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":         true,
+		"persistent": true,
+		"models":     s.agent.GetModels(),
+		"current":    s.agent.Model,
 	})
 }
 

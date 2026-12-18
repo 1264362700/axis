@@ -450,3 +450,79 @@ func TestRemoteModelsEndpoint(t *testing.T) {
 		t.Fatalf("expected redacted error payload, got %s", rec.Body.String())
 	}
 }
+
+func TestModelsSyncStoreFetchEndpoints(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"sync-a"},{"id":"sync-b"},{"id":"  "}]}`))
+	}))
+	defer upstream.Close()
+
+	ag := agent2.NewAgent()
+	ag.BaseUrl, ag.ApiKey, ag.Model = upstream.URL, "sk-test", "m0"
+	h := New(ag, "web").Handler()
+
+	// 1. 同步走降级路径：远端 2 个有效模型增量加入，当前模型不变。
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/models/sync", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("sync failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var syncBody struct {
+		Added      int      `json:"added"`
+		Models     []string `json:"models"`
+		Current    string   `json:"current"`
+		Persistent bool     `json:"persistent"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &syncBody); err != nil {
+		t.Fatalf("invalid sync json: %v", err)
+	}
+	if syncBody.Added != 2 || syncBody.Current != "m0" || syncBody.Persistent {
+		t.Fatalf("unexpected sync payload: %+v", syncBody)
+	}
+	for _, want := range []string{"sync-a", "sync-b"} {
+		found := false
+		for _, m := range syncBody.Models {
+			if m == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("missing %s in %v", want, syncBody.Models)
+		}
+	}
+
+	// 2. 指定端点拉取：非法 scheme 与缺失端点都要 400，合法端点但 Core 未合入时给出明确提示。
+	for _, body := range []string{`{"base_url":""}`, `{"base_url":"ftp://x/v1"}`} {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/models/fetch", bytes.NewBufferString(body)))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got %d: %s", body, rec.Code, rec.Body.String())
+		}
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/models/fetch", bytes.NewBufferString(`{"base_url":"https://example.com/v1","api_key":"sk-test"}`)))
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "FetchRemoteModelsFrom") {
+		t.Fatalf("expected explicit missing-core hint, got %d %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "sk-test") {
+		t.Fatalf("api key leaked: %s", rec.Body.String())
+	}
+
+	// 3. 持久化启用：Core 未合入时 400 且状态保持 false。
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/models/store", nil))
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "EnableModelStore") {
+		t.Fatalf("expected explicit missing-core hint, got %d %s", rec.Code, rec.Body.String())
+	}
+	for _, path := range []string{"/api/models", "/api/meta"} {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"persistent":false`) && !strings.Contains(rec.Body.String(), `"model_store":false`) {
+			t.Fatalf("expected disabled store state from %s: %d %s", path, rec.Code, rec.Body.String())
+		}
+	}
+}

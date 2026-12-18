@@ -184,5 +184,8 @@ GET /api/models/remote  →  agent.FetchRemoteModels()  →  GET {BASE_URL}/v1/m
 ### 5. 本项目 REST 端点
 
 - `GET /api/models/remote`：返回 `{"models":[{"id":...,"name":...,"owned_by":...}], "current":..., "local":[...], "count":N}`；上游失败返回 `502` 与 `{"error":"<脱敏友好文案>"}`。
-- `GET /api/models`：本地可选模型与端点配置（`current` / `models` / `endpoints`）。
+- `GET /api/models`：本地可选模型与端点配置（`current` / `models` / `endpoints` / `persistent`）。
+- `POST /api/models/sync`：拉取远端并增量并入可选列表；Core 合入 `SyncRemoteModels` 后自动落盘，未合入时桥接层降级为 `FetchRemoteModels` + `AddModel`。
+- `POST /api/models/fetch`：从请求体指定的 `base_url` / `api_key` 拉取列表（仅本次请求使用，不回显密钥、不改当前生效端点），需 Core 提供 `FetchRemoteModelsFrom`。
+- `POST /api/models/store`：启用 `~/.goagent/models.json` 持久化（仅默认路径，不接受任意路径），需 Core 提供 `EnableModelStore`。
 - `POST /api/models/add`、`POST /api/models/remove`、`POST /api/models`：添加 / 移除 / 切换模型。
