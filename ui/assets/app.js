@@ -619,21 +619,37 @@
         if (ended || !evt) return;
         finishThinking();
         retryCount++;
-        const from = evt.from_model || '', to = evt.to_model || '';
+        // 兼容两种负载：failover（切模型：from_model/to_model）与 retry（同模型重试：attempt/max_attempts/delay_ms/elapsed_ms）
+        const isFailover = !!(evt.from_model || evt.to_model);
         const rawReason = String(evt.reason || '');
         const reason = rawReason.split('\n')[0].trim();
+        let label = '已重试模型请求', dur = '';
         const rows = [];
-        if (from || to) rows.push(`<div class="proc-sub">切换模型: <code>${escapeHtml(from || '?')}</code> → <code>${escapeHtml(to || '?')}</code></div>`);
+        if (isFailover) {
+          const from = evt.from_model || '', to = evt.to_model || '';
+          if (from || to) rows.push(`<div class="proc-sub">切换模型: <code>${escapeHtml(from || '?')}</code> → <code>${escapeHtml(to || '?')}</code></div>`);
+        } else {
+          const attempt = Number(evt.attempt) || 0, max = Number(evt.max_attempts) || 0;
+          if (attempt > 0) label = max > 0 ? `已重试模型请求 (${attempt}/${max})` : `已重试模型请求 (${attempt})`;
+          const elapsed = Number(evt.elapsed_ms) || 0;
+          if (elapsed > 0) dur = fmtStepDur(elapsed);
+          const delay = Number(evt.delay_ms) || 0;
+          if (delay > 0) rows.push(`<div class="proc-sub">重试延迟: ${fmtStepDur(delay)}</div>`);
+        }
         if (reason) rows.push(`<div class="proc-sub">失败原因: <span title="${escapeHtml(rawReason)}">${escapeHtml(reason.length > 180 ? reason.slice(0, 180) + '…' : reason)}</span></div>`);
         const item = document.createElement('div');
         item.className = 'proc-item proc-retry';
         item.innerHTML = `
           <div class="proc-item-head">
             <span class="proc-icon">${PROC_ICONS.retry}</span>
-            <span class="proc-label">已重试模型请求</span>
+            <span class="proc-label"></span>
+            ${dur ? '<span class="proc-dur"></span>' : ''}
           </div>
           ${rows.join('')}
         `;
+        item.querySelector('.proc-label').textContent = label;
+        const durEl = item.querySelector('.proc-dur');
+        if (durEl) durEl.textContent = dur;
         procBody.appendChild(item);
         showProc();
         renderProcHead();
@@ -1242,6 +1258,7 @@
           case 'chunk': if (payload.text) currentTurn.pushChunk(payload.text); break;
           case 'tool': currentTurn.upsertTool(payload); break;
           case 'failover': currentTurn.pushRetry(payload); break;
+          case 'retry': currentTurn.pushRetry(payload); break;
           case 'steps': renderLiveSteps(payload.steps || []); break;
           case 'fs_changed': loadChanges(); loadFileTree(); loadWorkspaceFiles(); break;
           case 'injected':
