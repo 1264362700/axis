@@ -1149,7 +1149,8 @@
    *  1) 唯一平台判定源是 Platform.cap，组件用 data-cap 声明所需能力；
    *  2) 禁止在业务函数里散落 if (desktop)；
    *  3) 宿主原生动作统一走 HostBridge，未接桥接时给出明确反馈；
-   *  4) 全部逻辑内聚在 ui/assets 内，不改动任何 Go 代码。
+   *  4) 原生能力统一走 /api/native/*（server/bridge.go），三端端点语义一致；
+   *     前端逻辑仍全部内聚在 ui/assets 内。
    * 功能取向参考 DeepSeek Harness：能力即插件、聊天式创造模式、
    * 任务进度可回看、审批可复核——但只做前端能自洽的部分，不伪造后端状态。
    * ============================================================ */
@@ -1185,8 +1186,9 @@
   };
 
   const HostBridge = {
-    // available 由原生桥端点探测决定，不再依赖 Wails 注入对象（本项目 WebView 走外部
-    // HTTP 服务，Wails 的 /wails/runtime.js 与 bindings 默认不可用）。
+    // available 由统一桥端点探测决定（server/bridge.go 三端共用同一路由）：
+    // 桌面端 ping 返回 {"native":true}，Web 端同样 200 但 native=false，
+    // 不再靠 404 猜能力，也不依赖 Wails 注入对象。
     available: false,
     async probe() {
       try {
@@ -1211,7 +1213,7 @@
     },
     async call(action) {
       if (!this.available) {
-        toast('当前运行在 Web 端，原生能力不可用：' + action, 'info');
+        toast('原生能力不可用（需桌面宿主）：' + action, 'info');
         return { ok: false };
       }
       try {

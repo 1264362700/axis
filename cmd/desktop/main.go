@@ -28,9 +28,9 @@ func main() {
 		log.Fatalf("监听本地端口失败: %v", err)
 	}
 	srv := server.New(ag, "desktop")
-	// 在统一 HTTP 服务前挂一层原生桥：/api/native/* 走 Wails 宿主，其余透传。
-	bridge := &nativeBridge{next: srv.Handler()}
-	httpSrv := &http.Server{Handler: bridge}
+	// 挂统一宿主桥：/api/native/* 由 server.WithHost 分发给 Wails 宿主，其余透传给统一服务。
+	host := &desktopHost{}
+	httpSrv := &http.Server{Handler: srv.WithHost(host)}
 	go func() {
 		if err := httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			log.Printf("本地 UI 服务异常退出: %v", err)
@@ -58,8 +58,8 @@ func main() {
 		DevToolsEnabled: true,
 		URL:             url,
 	})
-	// 窗口创建完成后注入桥接，之后前端的 window.* / workspace.pick 才可用。
-	bridge.attach(app, win)
+	// 窗口创建完成后注入宿主引用，之后前端的 window.* / workspace.pick 才可用。
+	host.attach(app, win)
 
 	if err := app.Run(); err != nil {
 		log.Fatal(err)

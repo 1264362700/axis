@@ -31,8 +31,10 @@ func main() {
 	}
 
 	srv := server.New(ag, "web")
-	log.Printf("GoAgent Web UI 监听 http://localhost%s", addr)
-	if err := http.ListenAndServe(addr, srv.Handler()); err != nil {
+	// 统一宿主桥：Web 端注入 NoopHost，/api/native/* 返回明确的 native=false
+	// 而非 404，前端能力判定收口到同一套端点语义。
+	log.Printf("AXIS Web UI 监听 http://localhost%s", addr)
+	if err := http.ListenAndServe(addr, srv.WithHost(server.NoopHost{})); err != nil {
 		log.Fatal(err)
 	}
 }
