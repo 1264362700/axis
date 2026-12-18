@@ -371,51 +371,45 @@ html[data-theme="light"] .center-pane {
 }
 .msg-act-btn:hover { background: var(--bg-hover); border-color: var(--border); color: var(--text-primary); }
 
-/* Thinking —— 轻量内联的推理条，默认收起，展开时像便签而非大块 */
-.thinking-box { width: 100%; border: 1px solid var(--border); background: linear-gradient(180deg, rgba(255,255,255,0.028), transparent 60%), var(--bg-panel); border-radius: var(--radius-md); overflow: hidden; font-size: 12.5px; }
-.thinking-head { display: flex; align-items: center; gap: 9px; padding: 9px 13px; cursor: pointer; user-select: none; color: var(--text-secondary); transition: background var(--dur-fast); }
-.thinking-head::before { content: ""; width: 15px; height: 15px; flex-shrink: 0; background: no-repeat center/contain url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23a1a1a1' stroke-width='1.8'%3E%3Cpath d='M12 2a7 7 0 0 0-4 12.7V17h8v-2.3A7 7 0 0 0 12 2z'/%3E%3Cpath d='M9 20h6M10 22h4'/%3E%3C/svg%3E"); }
-.thinking-head:hover { background: var(--bg-hover); }
-.thinking-head > .spinner, .thinking-head > .tool-dot { display: none; }
-.thinking-label { font-weight: 600; color: var(--reason); letter-spacing: 0.01em; }
-.thinking-body { display: none; padding: 4px 14px 13px 37px; color: var(--text-muted); font-size: 12px; white-space: pre-wrap; max-height: 220px; overflow-y: auto; line-height: 1.7; border-left: 2px solid var(--border-strong); margin: 0 13px 12px; }
-.thinking-box.open .thinking-body { display: block; }
-.thinking-box.open .step-chevron { transform: rotate(90deg); }
-
-/* Step Timeline —— 无大外框，步骤用左侧竖线串成时间线 */
-.step-timeline { width: 100%; font-size: 12.5px; }
-.step-summary { display: flex; align-items: center; gap: 9px; padding: 7px 4px; cursor: pointer; user-select: none; color: var(--text-secondary); transition: color var(--dur-fast); }
-.step-summary:hover { color: var(--text-primary); }
-.step-summary::before { content: ""; width: 15px; height: 15px; flex-shrink: 0; background: no-repeat center/contain url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23a1a1a1' stroke-width='1.8'%3E%3Cpath d='M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z'/%3E%3C/svg%3E"); }
-.step-summary-ind { display: none; }
+/* 过程折叠块 —— 思考 / 工具调用 / 模型重试统一时间线，头部「已完成 · 用时 x」 */
 .step-chevron { margin-left: auto; transition: transform var(--dur-fast); color: var(--text-muted); }
-.step-timeline.open .step-chevron { transform: rotate(90deg); }
-.step-list { display: none; margin: 2px 0 4px 7px; padding-left: 16px; border-left: 1px solid var(--border-strong); flex-direction: column; gap: 2px; }
-.step-timeline.open .step-list { display: flex; }
-.step-item { position: relative; padding: 6px 8px; border-radius: var(--radius-sm); }
-.step-item::before { content: ""; position: absolute; left: -20px; top: 14px; width: 7px; height: 7px; border-radius: 50%; background: var(--bg-panel); border: 2px solid var(--success); }
-/* 真实 DOM 里 phase 类名在 .tool-dot 上，用 :has 让时间线圆点跟随状态 */
-.step-item:has(.tool-dot.denied)::before, .step-item.denied::before { border-color: var(--warning); }
-.step-item:has(.tool-dot.error)::before, .step-item.error::before { border-color: var(--danger); }
-.step-item:has(.spinner)::before { border-color: var(--accent); animation: pulseCursor 1s infinite; }
-.step-item-head { display: flex; align-items: center; gap: 8px; padding: 2px 4px; cursor: pointer; border-radius: var(--radius-sm); }
-.step-item-head:hover { background: var(--bg-hover); }
-.step-ind { display: none; }
-.tool-dot { display: none; }
-.tool-name { font-family: var(--font-mono); font-weight: 600; font-size: 12px; color: var(--text-primary); }
-.step-dur { margin-left: auto; font-family: var(--font-mono); font-size: 10.5px; color: var(--text-muted); background: var(--bg-elevated); padding: 1px 7px; border-radius: 999px; }
-.step-item-body { display: none; margin: 6px 4px 2px; padding: 9px 11px; border: 1px solid var(--border); border-left: 2px solid var(--border-strong); background: var(--code-bg); font-family: var(--font-mono); font-size: 11.5px; white-space: pre-wrap; max-height: 240px; overflow-y: auto; color: var(--text-secondary); border-radius: 0 var(--radius-sm) var(--radius-sm) 0; line-height: 1.6; }
-.step-item.open .step-item-body { display: block; }
+.proc-box { width: 100%; font-size: 12.5px; }
+.proc-head { display: inline-flex; align-items: center; gap: 8px; padding: 5px 6px 5px 2px; cursor: pointer; user-select: none; color: var(--text-secondary); border-radius: var(--radius-sm); transition: color var(--dur-fast); }
+.proc-head:hover { color: var(--text-primary); }
+.proc-ind { display: inline-flex; align-items: center; justify-content: center; width: 15px; height: 15px; color: var(--text-muted); flex-shrink: 0; }
+.proc-ind svg { width: 14px; height: 14px; }
+.proc-ind .spinner { width: 12px; height: 12px; }
+.proc-title { font-weight: 500; letter-spacing: 0.01em; font-variant-numeric: tabular-nums; }
+.proc-box[data-state="error"] .proc-title, .proc-box[data-state="error"] .proc-ind { color: var(--danger); }
+.proc-box[data-state="aborted"] .proc-title, .proc-box[data-state="aborted"] .proc-ind { color: var(--warning); }
+.proc-box.open > .proc-head .step-chevron { transform: rotate(90deg); }
+.proc-body { display: none; flex-direction: column; gap: 1px; padding: 4px 2px 12px 2px; margin-bottom: 10px; border-bottom: 1px solid var(--border); }
+.proc-box.open > .proc-body { display: flex; }
+.proc-item { color: var(--text-secondary); }
+.proc-item-head { display: flex; align-items: center; gap: 8px; padding: 4px 4px; border-radius: var(--radius-sm); line-height: 1.55; }
+.proc-item.proc-tool > .proc-item-head, .proc-item.proc-think > .proc-item-head { cursor: pointer; }
+.proc-item.proc-tool > .proc-item-head:hover, .proc-item.proc-think > .proc-item-head:hover { background: var(--bg-hover); color: var(--text-primary); }
+.proc-icon { display: inline-flex; align-items: center; justify-content: center; width: 15px; height: 15px; color: var(--text-muted); flex-shrink: 0; }
+.proc-icon svg { width: 14px; height: 14px; }
+.proc-label { color: var(--text-secondary); }
+.proc-dur { color: var(--text-muted); font-size: 11.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.proc-dur:not(:empty)::before { content: "· "; }
+.proc-item > .proc-item-head > .step-chevron { margin-left: auto; opacity: 0.5; }
+.proc-item.open > .proc-item-head > .step-chevron { opacity: 1; transform: rotate(90deg); }
+.proc-item.error .proc-icon, .proc-item.error .proc-label { color: var(--danger); }
+.proc-item.denied .proc-icon, .proc-item.denied .proc-label { color: var(--warning); }
+.proc-detail { display: none; margin: 4px 4px 8px 23px; padding: 8px 10px; border-left: 2px solid var(--border-strong); background: var(--code-bg); border-radius: 0 var(--radius-sm) var(--radius-sm) 0; font-family: var(--font-mono); font-size: 11.5px; line-height: 1.6; color: var(--text-secondary); white-space: pre-wrap; max-height: 240px; overflow-y: auto; }
+.proc-item.open > .proc-detail { display: block; }
+.proc-item.proc-think > .proc-detail { font-family: var(--font-sans); font-size: 12px; color: var(--text-muted); line-height: 1.75; max-height: 220px; }
+.proc-item.proc-retry { padding: 2px 0 4px; }
+.proc-sub { margin: 0 4px 1px 23px; font-size: 11.5px; line-height: 1.7; color: var(--text-muted); word-break: break-word; }
+.proc-sub code { font-family: var(--font-mono); font-size: 11px; color: var(--text-secondary); }
 
 .spinner { width: 13px; height: 13px; border: 2px solid var(--border-strong); border-top-color: var(--accent); border-radius: 50%; animation: spin 0.7s linear infinite; flex-shrink: 0; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .tool-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--success); flex-shrink: 0; }
 .tool-dot.denied { background: var(--warning); }
 .tool-dot.error { background: var(--danger); }
-.tool-name { font-family: var(--font-mono); font-weight: 600; font-size: 12px; color: var(--text-primary); }
-.step-dur { margin-left: auto; font-family: var(--font-mono); font-size: 10.5px; color: var(--text-muted); }
-.step-summary-ind, .step-ind { display: flex; align-items: center; justify-content: center; width: 14px; }
-.step-summary-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* Diff */
 .diff-view { font-family: var(--font-mono); font-size: 12px; line-height: 1.55; border-radius: var(--radius-sm); overflow-x: auto; background: var(--code-bg); border: 1px solid var(--border); margin: 8px 0; }
