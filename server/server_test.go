@@ -686,3 +686,135 @@ func TestAskUserAndPlanApprovalFlow(t *testing.T) {
 		t.Fatal("timed out waiting for plan decision")
 	}
 }
+
+func TestChatQueueSteersImmediatelyDuringStream(t *testing.T) {
+	var callNum atomic.Int32
+	firstEntered := make(chan struct{})
+	firstAborted := make(chan time.Duration, 1)
+
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := callNum.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+
+		if n == 1 {
+			start := time.Now()
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"第一段未完成\"}}]}\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			close(firstEntered)
+			select {
+			case <-r.Context().Done():
+				firstAborted <- time.Since(start)
+			case <-time.After(5 * time.Second):
+			}
+			return
+		}
+
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"已按插话转向\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	defer llmSrv.Close()
+
+	ag := agent2.NewAgent()
+	ag.BaseUrl = llmSrv.URL
+	ag.ApiKey = "test-key"
+	ag.Model = "test-model"
+	_ = ag.EnableMemorySupport(t.TempDir())
+
+	srv := New(ag, "web")
+	apiSrv := httptest.NewServer(srv.Handler())
+	defer apiSrv.Close()
+
+	streamDone := make(chan error, 1)
+	var gotInjected atomic.Bool
+	var fullChunks strings.Builder
+
+	go func() {
+		resp, err := http.Post(apiSrv.URL+"/api/chat/stream", "application/json", strings.NewReader(`{"message":"开始长任务"}`))
+		if err != nil {
+			streamDone <- err
+			return
+		}
+		defer resp.Body.Close()
+
+		scanner := bufio.NewScanner(resp.Body)
+		var curEvent string
+		for scanner.Scan() {
+			line := scanner.Text()
+			if strings.HasPrefix(line, "event:") {
+				curEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+				continue
+			}
+			if strings.HasPrefix(line, "data:") {
+				data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+				switch curEvent {
+				case "injected":
+					gotInjected.Store(true)
+				case "chunk":
+					var c struct {
+						Text string `json:"text"`
+					}
+					if json.Unmarshal([]byte(data), &c) == nil {
+						fullChunks.WriteString(c.Text)
+					}
+				}
+			}
+		}
+		streamDone <- scanner.Err()
+	}()
+
+	select {
+	case <-firstEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first LLM stream")
+	}
+
+	qResp, err := http.Post(apiSrv.URL+"/api/chat/queue", "application/json", strings.NewReader(`{"message":"立刻改用新方案"}`))
+	if err != nil {
+		t.Fatalf("POST /api/chat/queue failed: %v", err)
+	}
+	defer qResp.Body.Close()
+	if qResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from /api/chat/queue, got %d", qResp.StatusCode)
+	}
+	var qBody struct {
+		Mode    string `json:"mode"`
+		Steered bool   `json:"steered"`
+	}
+	if err := json.NewDecoder(qResp.Body).Decode(&qBody); err != nil {
+		t.Fatalf("decode queue response failed: %v", err)
+	}
+	if qBody.Mode != "steer" || !qBody.Steered {
+		t.Fatalf("expected mode=steer and steered=true, got %+v", qBody)
+	}
+
+	select {
+	case abortDur := <-firstAborted:
+		if abortDur >= time.Second {
+			t.Fatalf("expected first stream to be aborted quickly (<1s), took %v", abortDur)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first stream abort")
+	}
+
+	select {
+	case err := <-streamDone:
+		if err != nil {
+			t.Fatalf("stream error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for chat stream completion")
+	}
+
+	if !gotInjected.Load() {
+		t.Fatal("expected injected SSE event")
+	}
+	if !strings.Contains(fullChunks.String(), "已按插话转向") {
+		t.Fatalf("expected steered reply in chunks, got %q", fullChunks.String())
+	}
+}

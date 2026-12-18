@@ -990,6 +990,7 @@ func (s *Server) handleChatQueue(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Message     string              `json:"message"`
 		Attachments []agent2.Attachment `json:"attachments,omitempty"`
+		Mode        string              `json:"mode,omitempty"`
 	}
 	if err := readJSONBody(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
@@ -999,8 +1000,28 @@ func (s *Server) handleChatQueue(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "消息不能为空"})
 		return
 	}
-	n := s.agent.EnqueueInput(req.Message, req.Attachments)
-	writeJSON(w, http.StatusOK, map[string]interface{}{"queued": n})
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	var item agent2.QueuedInput
+	var steered bool
+	switch mode {
+	case "", string(agent2.InputModeSteer):
+		item, steered = s.agent.Steer(req.Message, req.Attachments)
+	case string(agent2.InputModeInject), string(agent2.InputModeFollowUp):
+		item, _ = s.agent.Enqueue(agent2.EnqueueRequest{
+			Message:     req.Message,
+			Attachments: req.Attachments,
+			Mode:        agent2.InputMode(mode),
+		})
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "不支持的队列模式"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"queued":  s.agent.QueuedCount(),
+		"id":      item.ID,
+		"mode":    item.Mode,
+		"steered": steered,
+	})
 }
 
 func (s *Server) handleChatQueueClear(w http.ResponseWriter, r *http.Request) {

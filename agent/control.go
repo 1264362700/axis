@@ -437,11 +437,16 @@ func (a *Agent) beginRun(parentCtx context.Context) (context.Context, func()) {
 
 func (a *Agent) beginStep(runCtx context.Context) (context.Context, func()) {
 	stepCtx, stepCancel := context.WithCancel(runCtx)
+	var shouldCancel bool
 	a.ctrlMu.Lock()
 	if a.runCtrl != nil {
 		a.runCtrl.stepCancel = stepCancel
+		shouldCancel = a.runCtrl.steerPending
 	}
 	a.ctrlMu.Unlock()
+	if shouldCancel {
+		stepCancel()
+	}
 
 	finish := func() {
 		stepCancel()

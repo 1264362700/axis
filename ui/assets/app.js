@@ -217,6 +217,12 @@
         rafId = null;
         if (!finished) { finished = true; displayed += pending; pending = ''; onRender(displayed, false); if (onDone) onDone(displayed); }
       },
+      flush() {
+        if (rafId) cancelAnimationFrame(rafId);
+        rafId = null;
+        streamEnded = true;
+        if (!finished) { finished = true; displayed += pending; pending = ''; onRender(displayed, false); if (onDone) onDone(displayed); }
+      },
     };
   }
 
@@ -409,6 +415,8 @@
     maybeScrollToBottom();
 
     const stepMap = new Map();
+    const fileGroupMap = new Map();
+    let lastGroup = null;
     let rawText = '', reasoningText = '', hasError = false, abortedByUser = false;
     let procState = 'running', ended = false, finalMs = 0, stepSeq = 0, retryCount = 0, thinkItem = null;
     const turnStart = performance.now();
@@ -505,6 +513,7 @@
         if (!chunk || ended) return;
         reasoningText += chunk;
         if (!thinkItem) {
+          lastGroup = null;
           thinkItem = document.createElement('div');
           thinkItem.className = 'proc-item proc-think open';
           thinkItem.innerHTML = `
@@ -572,7 +581,7 @@
         actions.hidden = true;
         maybeScrollToBottom(true);
       },
-      finish() { streamer.end(); },
+      finish(immediate = false) { if (immediate) streamer.flush(); else streamer.end(); },
       abort() { abortedByUser = true; streamer.abort(); },
       upsertTool(evt) {
         if (ended) return;
@@ -580,80 +589,84 @@
         const name = evt.name || 'tool';
         const key = evt.id || '';
         const meta = toolMeta(name);
-        let entry = key ? stepMap.get(key) : null;
-        if (!entry && !key) {
+        let call = key ? stepMap.get(key) : null;
+        if (!call && !key) {
           for (const cand of stepMap.values()) {
-            if (cand.name === name && (cand.phase === 'start' || cand.phase === 'confirm')) { entry = cand; break; }
+            if (cand.name === name && (cand.phase === 'start' || cand.phase === 'confirm')) { call = cand; break; }
           }
         }
-        if (!entry) {
+        if (!call) {
           const uid = key || `${name}#${++stepSeq}`;
-          const item = document.createElement('div');
-          item.className = 'proc-item proc-tool';
-          item.innerHTML = `
-            <div class="proc-item-head">
-              <span class="proc-icon">${PROC_ICONS[meta.icon] || PROC_ICONS.wrench}</span>
-              <span class="proc-label"></span>
-              <span class="proc-brief"></span>
-              <span class="proc-dur"></span>
-              ${CHEVRON_SVG}
-            </div>
-            <div class="proc-detail"></div>
-          `;
-          item.querySelector('.proc-label').textContent = meta.label;
-          item.querySelector('.proc-item-head').addEventListener('click', (e) => {
-            e.stopPropagation();
-            if (item.classList.contains('no-expand')) return;
-            item.classList.toggle('open');
-          });
-          procBody.appendChild(item);
-          entry = { item, name, meta, phase: 'start', startedAt: performance.now() };
-          stepMap.set(uid, entry);
+          call = { uid, name, meta, phase: 'start', startedAt: performance.now(), durationMs: null, args: '', detail: '', brief: '', fileTarget: null, group: null };
+          stepMap.set(uid, call);
         }
-        entry.phase = evt.phase || 'start';
-        const durEl = entry.item.querySelector('.proc-dur');
-        entry.item.classList.remove('error', 'denied');
-        if (entry.phase === 'start') durEl.textContent = '执行中';
-        else if (entry.phase === 'confirm') durEl.textContent = '待审批';
-        else if (entry.phase === 'denied') { entry.item.classList.add('denied'); durEl.textContent = '已拒绝'; }
-        else if (entry.phase === 'error') { entry.item.classList.add('error'); durEl.textContent = '失败'; }
-        else durEl.textContent = fmtStepDur(performance.now() - entry.startedAt);
 
-        const canExpand = !entry.meta.compact || entry.phase === 'error' || entry.phase === 'denied';
-        entry.item.classList.toggle('no-expand', !canExpand);
-        if (!canExpand) entry.item.classList.remove('open');
-
-        const brief = toolBrief(evt.arguments, name);
-        const briefEl = entry.item.querySelector('.proc-brief');
-        if (briefEl) briefEl.textContent = brief;
-
-        const bodyEl = entry.item.querySelector('.proc-detail');
-        bodyEl.innerHTML = '';
-        if (evt.arguments) {
-          const argLine = document.createElement('div');
-          argLine.textContent = '参数: ' + compactArgs(evt.arguments);
-          bodyEl.appendChild(argLine);
+        call.phase = evt.phase || 'start';
+        if (evt.arguments) call.args = evt.arguments;
+        if (evt.detail != null && evt.detail !== '') call.detail = String(evt.detail);
+        if (call.phase !== 'start' && call.phase !== 'confirm' && call.durationMs == null) {
+          call.durationMs = Math.max(1, Math.round(performance.now() - call.startedAt));
         }
-        if (evt.detail) {
-          const detail = String(evt.detail);
-          if (detail.includes('```diff\n')) {
-            const m = detail.match(/```diff\n([\s\S]*?)```/);
-            if (m) {
-              const header = document.createElement('div');
-              header.textContent = '输出: ' + summarizeOutput(detail.split('```diff')[0], 2, 160).replace(/\n/g, ' ');
-              bodyEl.appendChild(header);
-              const diffLines = m[1].replace(/\s+$/, '').split('\n');
-              const diffBox = document.createElement('div');
-              diffBox.innerHTML = renderDiffHtml(diffLines.slice(0, 12).join('\n'))
-                + (diffLines.length > 12 ? `<div class="proc-sub">… 已省略 ${diffLines.length - 12} 行 Diff</div>` : '');
-              bodyEl.appendChild(diffBox);
-            } else {
-              bodyEl.appendChild(document.createTextNode('输出:\n' + summarizeOutput(detail)));
-            }
+
+        const ft = extractToolFileTarget(name, call.args);
+        if (ft) call.fileTarget = ft;
+        const brief = toolBrief(call.args, name);
+        if (brief) call.brief = brief;
+
+        let group = call.group;
+        if (!group) {
+          const fileKey = (name === 'read_file' || name === 'file_info') && call.fileTarget?.path ? `${name}::${call.fileTarget.path}` : '';
+          if (fileKey && fileGroupMap.has(fileKey)) {
+            group = fileGroupMap.get(fileKey);
+            lastGroup = null;
+          } else if (!fileKey && meta.compact && name !== 'read_file' && name !== 'file_info' && lastGroup && lastGroup.name === name) {
+            group = lastGroup;
           } else {
-            bodyEl.appendChild(document.createTextNode('输出:\n' + summarizeOutput(detail)));
+            const item = document.createElement('div');
+            item.className = 'proc-item proc-tool';
+            item.innerHTML = `
+              <div class="proc-item-head">
+                <span class="proc-icon">${PROC_ICONS[meta.icon] || PROC_ICONS.wrench}</span>
+                <span class="proc-label"></span>
+                <span class="proc-count"></span>
+                <span class="proc-brief"></span>
+                <span class="proc-dur"></span>
+                ${CHEVRON_SVG}
+              </div>
+              <div class="proc-detail"></div>
+            `;
+            item.querySelector('.proc-label').textContent = meta.label;
+            procBody.appendChild(item);
+            group = { item, name, meta, calls: [], filePath: call.fileTarget?.path || '', startLine: null, endLine: null };
+            item.querySelector('.proc-item-head').addEventListener('click', (e) => {
+              e.stopPropagation();
+              if (group.item.classList.contains('is-file-link') && group.filePath) {
+                previewFile(group.filePath, { startLine: group.startLine, endLine: group.endLine });
+                return;
+              }
+              if (group.item.classList.contains('no-expand')) return;
+              group.item.classList.toggle('open');
+            });
+            if (fileKey) {
+              fileGroupMap.set(fileKey, group);
+              lastGroup = null;
+            } else if (meta.compact && name !== 'read_file' && name !== 'file_info') {
+              lastGroup = group;
+            } else {
+              lastGroup = null;
+            }
           }
+          call.group = group;
+          group.calls.push(call);
         }
+
+        if (call.fileTarget?.path) {
+          group.filePath = call.fileTarget.path;
+          group.startLine = call.fileTarget.startLine || null;
+          group.endLine = call.fileTarget.endLine || null;
+        }
+
+        renderToolGroup(group);
         showProc();
         renderProcHead();
         maybeScrollToBottom();
@@ -661,6 +674,7 @@
       pushRetry(evt) {
         if (ended || !evt) return;
         finishThinking();
+        lastGroup = null;
         retryCount++;
         // 兼容两种负载：failover（切模型：from_model/to_model）与 retry（同模型重试：attempt/max_attempts/delay_ms/elapsed_ms）
         const isFailover = !!(evt.from_model || evt.to_model);
@@ -702,6 +716,117 @@
   }
 
   function formatMaybeJSON(s) { try { return JSON.stringify(JSON.parse(s), null, 2); } catch { return s; } }
+
+  function extractToolFileTarget(name, args) {
+    if (name !== 'read_file' && name !== 'file_info') return null;
+    if (!args) return null;
+    let obj;
+    try { obj = JSON.parse(args); } catch { return null; }
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+    const rawPath = typeof obj.path === 'string' ? obj.path : (typeof obj.file_path === 'string' ? obj.file_path : '');
+    const p = rawPath.trim().replace(/\\/g, '/');
+    if (!p) return null;
+    const startLine = Number(obj.start_line) > 0 ? Math.floor(Number(obj.start_line)) : null;
+    const endLine = Number(obj.end_line) > 0 ? Math.floor(Number(obj.end_line)) : null;
+    return { path: p, startLine, endLine };
+  }
+
+  function renderToolGroup(group) {
+    const calls = group.calls;
+    const countEl = group.item.querySelector('.proc-count');
+    if (countEl) countEl.textContent = calls.length > 1 ? `×${calls.length}` : '';
+
+    let groupPhase = 'done';
+    if (calls.some((c) => c.phase === 'confirm')) groupPhase = 'confirm';
+    else if (calls.some((c) => c.phase === 'start')) groupPhase = 'start';
+    else if (calls.some((c) => c.phase === 'error')) groupPhase = 'error';
+    else if (calls.some((c) => c.phase === 'denied')) groupPhase = 'denied';
+
+    const durEl = group.item.querySelector('.proc-dur');
+    group.item.classList.remove('error', 'denied');
+    if (groupPhase === 'start') durEl.textContent = '执行中';
+    else if (groupPhase === 'confirm') durEl.textContent = '待审批';
+    else if (groupPhase === 'denied') { group.item.classList.add('denied'); durEl.textContent = '已拒绝'; }
+    else if (groupPhase === 'error') { group.item.classList.add('error'); durEl.textContent = '失败'; }
+    else {
+      const totalMs = calls.reduce((acc, c) => acc + (c.durationMs != null ? c.durationMs : 0), 0);
+      durEl.textContent = fmtStepDur(totalMs);
+    }
+
+    const briefEl = group.item.querySelector('.proc-brief');
+    if (briefEl) {
+      let briefText = '';
+      if (group.name === 'read_file' || group.name === 'file_info') {
+        if (calls.length > 1 && group.filePath) {
+          briefText = group.filePath.length > 48 ? group.filePath.slice(0, 48) + '…' : group.filePath;
+        } else {
+          for (let i = calls.length - 1; i >= 0; i--) {
+            if (calls[i].brief) { briefText = calls[i].brief; break; }
+          }
+          if (!briefText && group.filePath) briefText = group.filePath.slice(0, 48);
+        }
+      } else {
+        for (let i = calls.length - 1; i >= 0; i--) {
+          if (calls[i].brief) { briefText = calls[i].brief; break; }
+        }
+      }
+      briefEl.textContent = briefText;
+    }
+
+    const isFilePreview = (group.name === 'read_file' || group.name === 'file_info')
+      && !!group.filePath
+      && groupPhase !== 'error'
+      && groupPhase !== 'denied';
+
+    const headEl = group.item.querySelector('.proc-item-head');
+    const bodyEl = group.item.querySelector('.proc-detail');
+    bodyEl.innerHTML = '';
+
+    if (isFilePreview) {
+      group.item.classList.add('is-file-link');
+      group.item.classList.remove('no-expand', 'open');
+      if (headEl) headEl.title = '点击在右侧抽屉查看代码';
+      return;
+    }
+
+    group.item.classList.remove('is-file-link');
+    if (headEl) headEl.removeAttribute('title');
+
+    const canExpand = !group.meta.compact || groupPhase === 'error' || groupPhase === 'denied';
+    group.item.classList.toggle('no-expand', !canExpand);
+    if (!canExpand) {
+      group.item.classList.remove('open');
+      return;
+    }
+
+    const focusCall = calls.find((c) => c.phase === 'error' || c.phase === 'denied') || calls[calls.length - 1];
+    if (!focusCall) return;
+    if (focusCall.args) {
+      const argLine = document.createElement('div');
+      argLine.textContent = '参数: ' + compactArgs(focusCall.args);
+      bodyEl.appendChild(argLine);
+    }
+    if (focusCall.detail) {
+      const detail = String(focusCall.detail);
+      if (detail.includes('```diff\n')) {
+        const m = detail.match(/```diff\n([\s\S]*?)```/);
+        if (m) {
+          const header = document.createElement('div');
+          header.textContent = '输出: ' + summarizeOutput(detail.split('```diff')[0], 2, 160).replace(/\n/g, ' ');
+          bodyEl.appendChild(header);
+          const diffLines = m[1].replace(/\s+$/, '').split('\n');
+          const diffBox = document.createElement('div');
+          diffBox.innerHTML = renderDiffHtml(diffLines.slice(0, 12).join('\n'))
+            + (diffLines.length > 12 ? `<div class="proc-sub">… 已省略 ${diffLines.length - 12} 行 Diff</div>` : '');
+          bodyEl.appendChild(diffBox);
+        } else {
+          bodyEl.appendChild(document.createTextNode('输出:\n' + summarizeOutput(detail)));
+        }
+      } else {
+        bodyEl.appendChild(document.createTextNode('输出:\n' + summarizeOutput(detail)));
+      }
+    }
+  }
 
   // 过程卡片只给摘要：折叠时靠一句话说明「对谁做了什么」，展开后也不铺开整段参数/输出原文。
   function toolBrief(args, name) {
@@ -877,16 +1002,29 @@
   }
   $('btnRefreshTree').addEventListener('click', loadFileTree);
 
-  async function previewFile(relPath) {
+  async function previewFile(relPath, opts = {}) {
     try {
       const data = await apiJSON(`/api/fs/read?path=${encodeURIComponent(relPath)}`);
       state.currentPreviewPath = data.path;
-      $('previewPath').textContent = `${data.path} (${data.lines} 行)`;
+      const startLine = Number(opts.startLine) > 0 ? Math.floor(Number(opts.startLine)) : null;
+      const endLine = Number(opts.endLine) > 0 ? Math.floor(Number(opts.endLine)) : startLine;
+      const rangeSuffix = startLine ? `:${startLine}${endLine && endLine !== startLine ? '-' + endLine : ''}` : '';
+      $('previewPath').textContent = `${data.path}${rangeSuffix} (${data.lines} 行)`;
       $('btnCiteFile').hidden = false;
       const lines = (data.content || '').split('\n');
-      const rows = lines.map((line, i) => `<tr><td class="code-ln">${i + 1}</td><td class="code-txt">${highlightCode(line, data.ext)}</td></tr>`).join('');
+      const rows = lines.map((line, i) => {
+        const ln = i + 1;
+        const hl = startLine && ln >= startLine && ln <= (endLine || startLine) ? ' class="code-hl"' : '';
+        return `<tr data-line="${ln}"${hl}><td class="code-ln">${ln}</td><td class="code-txt">${highlightCode(line, data.ext)}</td></tr>`;
+      }).join('');
       $('previewContent').innerHTML = `<table class="code-table">${rows}</table>`;
       openWorkbenchTab('preview');
+      if (startLine) {
+        requestAnimationFrame(() => {
+          const targetRow = $('previewContent').querySelector(`tr[data-line="${startLine}"]`);
+          if (targetRow) targetRow.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        });
+      }
     } catch (e) { toast('读取文件失败: ' + e.message, 'error'); }
   }
 
@@ -1919,10 +2057,18 @@
   $('btnPlanApprove').addEventListener('click', () => submitPlanApproval(true));
   $('btnPlanReject').addEventListener('click', () => submitPlanApproval(false));
 
-  function updateQueueUI(count) {
+  function updateQueueUI(count, steered = false) {
     state.queuedCount = count;
     $('queueStrip').hidden = count <= 0;
-    if (count > 0) $('queueText').textContent = `已排队 ${count} 条插队引导消息，将在当前步骤后注入`;
+    if (count > 0) {
+      if (steered) {
+        $('queueText').textContent = count > 1
+          ? `已发送 ${count} 条插话，正在打断当前步骤并转向…`
+          : '已发送插话，正在打断当前步骤并转向…';
+      } else {
+        $('queueText').textContent = `已排队 ${count} 条插队引导消息，将在当前步骤后注入`;
+      }
+    }
   }
   $('btnClearQueue').addEventListener('click', async () => {
     try { await apiJSON('/api/chat/queue', { method: 'DELETE' }); updateQueueUI(0); } catch {}
@@ -1951,8 +2097,8 @@
 
     if (state.busy) {
       try {
-        const res = await apiJSON('/api/chat/queue', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message: text, attachments: atts }) });
-        updateQueueUI(res.queued || 1);
+        const res = await apiJSON('/api/chat/queue', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message: text, attachments: atts, mode: 'steer' }) });
+        updateQueueUI(res.queued || 1, !!res.steered);
       } catch (e) { toast('插队失败: ' + e.message, 'error'); }
       return;
     }
@@ -1986,7 +2132,7 @@
           case 'steps': renderLiveSteps(payload.steps || []); break;
           case 'fs_changed': loadChanges(); loadFileTree(); loadWorkspaceFiles(); break;
           case 'injected':
-            currentTurn.finish();
+            currentTurn.finish(true);
             appendUserMessage(payload.message || '', payload.attachments || []);
             updateQueueUI(Math.max(0, state.queuedCount - 1));
             currentTurn = createAssistantTurn(payload.message || '');

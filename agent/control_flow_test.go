@@ -333,3 +333,20 @@ func TestRunStateTransitions(t *testing.T) {
 		t.Fatalf("unexpected phase transitions: %v", phases)
 	}
 }
+
+func TestBeginStepCancelsImmediatelyWhenSteerPending(t *testing.T) {
+	ag := NewAgent()
+	runCtx, finishRun := ag.beginRun(context.Background())
+	defer finishRun()
+
+	if !ag.triggerSteerCancel() {
+		t.Fatal("expected triggerSteerCancel to return true during active run")
+	}
+
+	stepCtx, finishStep := ag.beginStep(runCtx)
+	defer finishStep()
+
+	if !errors.Is(stepCtx.Err(), context.Canceled) {
+		t.Fatalf("expected stepCtx to be canceled immediately when steerPending=true, got %v", stepCtx.Err())
+	}
+}
