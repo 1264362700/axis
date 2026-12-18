@@ -764,3 +764,13 @@ html[data-platform="desktop"] .app-window-slot { display: flex; }
 html[data-platform="desktop"] .win-btn { width: 30px; height: 30px; }
 html[data-platform="desktop"] .win-btn svg { display: block; }
 html[data-platform="desktop"] .win-btn.win-close:hover { background: var(--danger); color: #fff; }
+
+/* ---------- 工作区更多操作菜单（桌面端专属） ---------- */
+.workspace-switcher { position: relative; }
+.ws-more-btn { display: inline-flex; align-items: center; padding: 4px 6px; }
+.ws-more-btn svg { display: block; }
+.ws-menu { position: absolute; right: 10px; top: calc(100% - 3px); min-width: 178px; display: flex; flex-direction: column; gap: 2px; padding: 4px; background: var(--bg-panel); border: 1px solid var(--border-strong); border-radius: var(--radius-sm); box-shadow: var(--shadow-lg); z-index: 90; }
+.ws-menu[hidden] { display: none; }
+.ws-menu-item { display: flex; align-items: center; gap: 8px; width: 100%; border: none; background: transparent; color: var(--text-secondary); font-size: 11.5px; padding: 7px 9px; border-radius: 7px; cursor: pointer; text-align: left; transition: background var(--dur-fast), color var(--dur-fast); }
+.ws-menu-item:hover { background: var(--bg-hover); color: var(--text-primary); }
+.ws-menu-item svg { flex-shrink: 0; opacity: 0.75; }

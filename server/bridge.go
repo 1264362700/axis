@@ -19,7 +19,13 @@ import (
 // 统一后三端共用同一套 /api/native/* 端点语义，前端不再靠 HTTP 404 猜能力。
 type Host interface {
 	Available() bool
-	Call(action string) (map[string]any, error)
+	Call(action string, args map[string]any) (map[string]any, error)
+}
+
+// WorkspaceChangeListener 是 Host 的可选扩展：宿主可监听工作区切换
+// （桌面端用来记住上次工作区，Web 端 NoopHost 不实现）。
+type WorkspaceChangeListener interface {
+	OnWorkspaceChange(path string)
 }
 
 // ErrNativeUnavailable 是 NoopHost.Call 返回的标准错误。
@@ -30,7 +36,9 @@ type NoopHost struct{}
 
 func (NoopHost) Available() bool { return false }
 
-func (NoopHost) Call(string) (map[string]any, error) { return nil, ErrNativeUnavailable }
+func (NoopHost) Call(string, map[string]any) (map[string]any, error) {
+	return nil, ErrNativeUnavailable
+}
 
 // WithHost 在统一 HTTP 服务前包装一层宿主桥：
 //
@@ -45,6 +53,8 @@ func (s *Server) WithHost(h Host) http.Handler {
 	if h == nil {
 		h = NoopHost{}
 	}
+	// server.New 默认把工作区记为进程 cwd；若 bootstrap 选项已指定其他目录，先对齐。
+	s.syncWorkDirFromAgent()
 	next := s.Handler()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -62,7 +72,7 @@ func (s *Server) WithHost(h Host) http.Handler {
 			s.serveWorkspaceBrowse(w, r)
 			return
 		case "/api/workspace/change":
-			s.serveWorkspaceChange(w, r)
+			s.serveWorkspaceChange(w, r, h)
 			return
 		default:
 			next.ServeHTTP(w, r)
@@ -82,13 +92,14 @@ func serveNativeCall(w http.ResponseWriter, r *http.Request, h Host) {
 		return
 	}
 	var req struct {
-		Action string `json:"action"`
+		Action string         `json:"action"`
+		Args   map[string]any `json:"args"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil || req.Action == "" {
 		writeNativeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid action"})
 		return
 	}
-	res, err := h.Call(req.Action)
+	res, err := h.Call(req.Action, req.Args)
 	if err != nil {
 		// 业务失败用 200 + ok:false，前端 apiJSON 不抛错、能拿到 error 文案
 		writeNativeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
@@ -229,7 +240,15 @@ func (s *Server) serveWorkspaceBrowse(w http.ResponseWriter, r *http.Request) {
 }
 
 // serveWorkspaceChange 把前端选中的目录应用到运行时工作区。
-func (s *Server) serveWorkspaceChange(w http.ResponseWriter, r *http.Request) {
+func (s *Server) syncWorkDirFromAgent() {
+	if s.agent == nil || s.agent.WorkDir == "" {
+		return
+	}
+	s.workDir = s.agent.WorkDir
+	s.sandbox.WorkDir = s.agent.WorkDir
+}
+
+func (s *Server) serveWorkspaceChange(w http.ResponseWriter, r *http.Request, h Host) {
 	if r.Method != http.MethodPost {
 		writeNativeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
 		return
@@ -253,5 +272,8 @@ func (s *Server) serveWorkspaceChange(w http.ResponseWriter, r *http.Request) {
 	// 同步本层视图：/api/meta 的 workdir 与 /api/fs/* 的沙箱根目录
 	s.workDir = abs
 	s.sandbox.WorkDir = abs
+	if l, ok := h.(WorkspaceChangeListener); ok {
+		l.OnWorkspaceChange(abs)
+	}
 	writeNativeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": abs})
 }

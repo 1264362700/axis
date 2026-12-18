@@ -12,14 +12,16 @@ import (
 type stubHost struct {
 	available  bool
 	lastAction string
+	lastArgs   map[string]any
 	res        map[string]any
 	err        error
 }
 
 func (h *stubHost) Available() bool { return h.available }
 
-func (h *stubHost) Call(action string) (map[string]any, error) {
+func (h *stubHost) Call(action string, args map[string]any) (map[string]any, error) {
 	h.lastAction = action
+	h.lastArgs = args
 	return h.res, h.err
 }
 

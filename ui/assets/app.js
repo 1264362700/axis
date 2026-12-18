@@ -1182,7 +1182,20 @@
       renderAttachments();
     } catch (err) { toast('上传失败: ' + err.message, 'error'); }
   }
-  $('btnAttach').addEventListener('click', () => $('fileInput').click());
+  // 添加附件：桌面端走原生文件多选对话框（files.pick），Web 端走浏览器文件选择
+  async function pickAttachments() {
+    if (Platform.has('native-files')) {
+      const res = await HostBridge.call('files.pick');
+      const files = (res && res.ok && res.files) || [];
+      if (!files.length) return;
+      files.forEach((f) => state.attachments.push({ name: f.name, mime: f.mime, base64: f.url }));
+      renderAttachments();
+      toast(`已添加 ${files.length} 个附件`, 'success');
+      return;
+    }
+    $('fileInput').click();
+  }
+  $('btnAttach').addEventListener('click', pickAttachments);
   $('fileInput').addEventListener('change', async (e) => { await uploadFiles(e.target.files); $('fileInput').value = ''; });
   $('inputBox').addEventListener('paste', async (e) => {
     const imgs = Array.from(e.clipboardData?.items || []).filter((it) => it.type.startsWith('image/')).map((it) => it.getAsFile()).filter(Boolean);
@@ -1371,12 +1384,18 @@
       this.cap = {
         hostFS: bridged,
         nativeWindow: bridged,
+        desktopShell: bridged,
+        nativeFiles: bridged,
         appExtra: app,
         allowShell: app,
         unrestrictedFS: app,
         hostBridge: HostBridge.available,
       };
       document.documentElement.dataset.platform = this.mode;
+      const attachBtn = $('btnAttach');
+      if (attachBtn) attachBtn.title = this.has('native-files') ? '添加附件（桌面原生文件选择）' : '添加附件';
+      const closeBtn = $('winClose');
+      if (closeBtn) closeBtn.title = this.has('native-window') ? '最小化到系统托盘' : '关闭';
       $('modeBadge').textContent = app ? 'DESKTOP' : 'WEB';
       $('sbHost').textContent = app ? '本地宿主' : '沙箱模式';
       $('wsPath').textContent = $('sbWorkdir').textContent || '—';
@@ -1430,12 +1449,12 @@
         }
       } catch (_) {}
     },
-    async callRaw(action) {
+    async callRaw(action, args) {
       try {
         return await apiJSON('/api/native/call', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action }),
+          body: JSON.stringify(args ? { action, args } : { action }),
         });
       } catch (e) {
         return { ok: false, error: e.message };
@@ -1461,12 +1480,12 @@
       const ws = $('btnSwitchWorkspace');
       if (ws) ws.addEventListener('click', () => WorkspacePicker.open());
     },
-    async call(action) {
+    async call(action, args) {
       if (!this.available) {
         toast('原生能力不可用（需桌面宿主）：' + action, 'info');
         return { ok: false };
       }
-      const res = await this.callRaw(action);
+      const res = await this.callRaw(action, args);
       if (!res.ok && res.error) toast('宿主调用失败：' + res.error, 'error');
       return res;
     },
@@ -1560,8 +1579,32 @@
         if (await this.apply(this.current)) closeModal('workspaceModal');
       });
       $('workspaceModal').addEventListener('click', (e) => { if (e.target.id === 'workspaceModal') closeModal('workspaceModal'); });
+      // 桌面端专属：工作区「⋯」菜单（文件管理器 / 终端）
+      const moreBtn = $('btnWorkspaceMore'), wsMenu = $('wsMenu');
+      if (moreBtn && wsMenu) {
+        moreBtn.addEventListener('click', (e) => { e.stopPropagation(); wsMenu.hidden = !wsMenu.hidden; });
+        wsMenu.addEventListener('click', (e) => {
+          const item = e.target.closest('[data-ws-action]');
+          if (!item) return;
+          wsMenu.hidden = true;
+          runWorkspaceAction(item.dataset.wsAction);
+        });
+        document.addEventListener('click', () => { wsMenu.hidden = true; });
+      }
     },
   };
+
+  // 桌面端专属：把当前工作区交给系统文件管理器 / 终端打开
+  async function runWorkspaceAction(kind) {
+    if (!HostBridge.available) { toast('该操作需要桌面端宿主支持', 'info'); return; }
+    const workdir = state.workdir;
+    if (!workdir) { toast('尚未选择工作区', 'info'); return; }
+    const action = kind === 'terminal' ? 'shell.openTerminal' : 'shell.reveal';
+    const res = await HostBridge.call(action, { path: workdir });
+    if (res && res.ok) {
+      toast(kind === 'terminal' ? '已在终端中打开工作区' : '已在文件管理器中显示工作区', 'success');
+    }
+  }
 
   const CmdPalette = {
     filtered: [],
@@ -1588,8 +1631,10 @@
         { name: '刷新运行指标', hint: 'Metrics', run: () => refreshMetrics() },
         { name: '清空插队队列', hint: 'Queue', run: async () => { try { await apiJSON('/api/chat/queue', { method: 'DELETE' }); updateQueueUI(0); } catch {} } },
         { name: '扩展：生成一个新插件方案', hint: '创造模式', run: () => Extensions.createPrompt() },
-        { name: '添加附件', hint: '上传', run: () => $('fileInput').click() },
+        { name: '添加附件', hint: Platform.has('native-files') ? '原生选择' : '上传', run: () => pickAttachments() },
         { name: '切换工作区目录', hint: '工作区', run: () => WorkspacePicker.open() },
+        { name: '工作区：在文件管理器中显示', hint: '桌面', cap: 'desktop-shell', run: () => runWorkspaceAction('reveal') },
+        { name: '工作区：在终端中打开', hint: '桌面', cap: 'desktop-shell', run: () => runWorkspaceAction('terminal') },
         { name: '窗口：最小化', hint: '桌面', cap: 'native-window', run: () => HostBridge.call('window.minimize') },
         { name: '窗口：最大化', hint: '桌面', cap: 'native-window', run: () => HostBridge.call('window.maximize') },
         { name: '关于 枢 / AXIS', hint: '品牌', run: () => toast('枢 / AXIS · 以循环为轴，编排工具、子代理与记忆', 'info') },
@@ -1763,11 +1808,13 @@
         </div>
         <div class="settings-group"><div class="section-title">桌面增强</div>
           <div class="host-list">
-            <div><span>窗口控制</span><span class="host-badge ${hostOk ? 'ok' : ''}">${hostOk ? '已连接' : '需桥接'}</span></div>
-            <div><span>本地工作区切换</span><span class="host-badge ${hostOk ? 'ok' : ''}">${hostOk ? '已连接' : '需桥接'}</span></div>
-            <div><span>全局快捷键 / 系统托盘</span><span class="host-badge ${hostOk ? 'ok' : ''}">${hostOk ? '已连接' : '需桥接'}</span></div>
+            <div><span>无边框窗口与窗控</span><span class="host-badge ${hostOk ? 'ok' : ''}">${hostOk ? '已启用' : '仅桌面端'}</span></div>
+            <div><span>原生文件选择（附件）</span><span class="host-badge ${hostOk ? 'ok' : ''}">${hostOk ? '已启用' : '仅桌面端'}</span></div>
+            <div><span>文件管理器 / 终端集成</span><span class="host-badge ${hostOk ? 'ok' : ''}">${hostOk ? '已启用' : '仅桌面端'}</span></div>
+            <div><span>系统托盘与关闭最小化</span><span class="host-badge ${hostOk ? 'ok' : ''}">${hostOk ? '已启用' : '仅桌面端'}</span></div>
+            <div><span>记住上次工作区与窗口尺寸</span><span class="host-badge ${hostOk ? 'ok' : ''}">${hostOk ? '已启用' : '仅桌面端'}</span></div>
           </div>
-          <div class="pane-sub">当前为纯 UI 模式：能力入口按平台显示，原生动作需阶段 4 的 Wails 桥接。</div>
+          <div class="pane-sub">Web 端保持轻量沙箱模式；以上能力仅在桌面 App 中由 Wails 宿主提供，Web 端自动隐藏相关入口。</div>
         </div>`;
       el.onclick = (e) => {
         const b = e.target.closest('button'); if (!b) return;
