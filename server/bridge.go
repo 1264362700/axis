@@ -4,6 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
 )
 
 // Host 是宿主能力的统一抽象。三端各自注入实现：
@@ -29,8 +34,10 @@ func (NoopHost) Call(string) (map[string]any, error) { return nil, ErrNativeUnav
 
 // WithHost 在统一 HTTP 服务前包装一层宿主桥：
 //
-//	GET  /api/native/ping -> {"native": bool}，恒 200（Web 端也有端点，只是 false）
-//	POST /api/native/call -> action 分发给注入的 Host
+//	GET  /api/native/ping      -> {"native": bool}，恒 200（Web 端也有端点，只是 false）
+//	POST /api/native/call      -> action 分发给注入的 Host
+//	GET  /api/workspace/browse -> 服务工作端目录列表（Web 端自绘目录选择器用）
+//	POST /api/workspace/change -> 切换工作区目录并同步 server 视图
 //	其余请求原样透传给 s.Handler()
 //
 // 注意：本方法不修改 s.Handler() 的任何路由，因此与 server.go 的并行开发完全解耦。
@@ -50,6 +57,12 @@ func (s *Server) WithHost(h Host) http.Handler {
 			return
 		case "/api/native/call":
 			serveNativeCall(w, r, h)
+			return
+		case "/api/workspace/browse":
+			s.serveWorkspaceBrowse(w, r)
+			return
+		case "/api/workspace/change":
+			s.serveWorkspaceChange(w, r)
 			return
 		default:
 			next.ServeHTTP(w, r)
@@ -88,4 +101,157 @@ func serveNativeCall(w http.ResponseWriter, r *http.Request, h Host) {
 		res["ok"] = true
 	}
 	writeNativeJSON(w, http.StatusOK, res)
+}
+
+// ---------------------------------------------------------------------------
+// 工作区目录选择（Web / Desktop 共用）
+//
+// 桌面端 workspace.pick 由 Wails 弹原生目录对话框拿到路径；Web 端浏览器无法打开
+// 系统对话框，因此改由服务端列目录、前端自绘选择器。两边最终都调用同一个
+// /api/workspace/change，把目录交给 core 的 ChangeWorkDir 钩子并同步本层视图
+// （s.workDir 供 /api/meta，s.sandbox.WorkDir 供 /api/fs/*）。
+// ---------------------------------------------------------------------------
+
+type wsDirEntry struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+}
+
+type wsShortcut struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+}
+
+// resolveUserPath 展开 ~ 并转成绝对路径。
+func resolveUserPath(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", errors.New("目录不能为空")
+	}
+	if raw == "~" || strings.HasPrefix(raw, "~/") || strings.HasPrefix(raw, `~\`) {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if raw == "~" {
+				raw = home
+			} else {
+				raw = filepath.Join(home, raw[2:])
+			}
+		}
+	}
+	return filepath.Abs(raw)
+}
+
+// workspaceRoots 返回快捷位置：主目录、当前工作区、各盘符（Windows）或根目录。
+func (s *Server) workspaceRoots() []wsShortcut {
+	roots := make([]wsShortcut, 0, 8)
+	seen := make(map[string]bool, 8)
+	add := func(name, p string) {
+		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		key := strings.ToLower(clean)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		roots = append(roots, wsShortcut{Name: name, Path: clean})
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		add("主目录", home)
+	}
+	if s != nil && s.workDir != "" {
+		add("当前工作区", s.workDir)
+	}
+	if runtime.GOOS == "windows" {
+		for c := 'A'; c <= 'Z'; c++ {
+			drive := string(c) + ":\\"
+			if info, err := os.Stat(drive); err == nil && info.IsDir() {
+				add(string(c)+":", drive)
+			}
+		}
+	} else {
+		add("/", "/")
+	}
+	return roots
+}
+
+// serveWorkspaceBrowse 列出目标目录下的子目录，供 Web 端目录选择器使用。
+// 业务失败沿用桥接口径：200 + {"ok":false,"error":...}。
+func (s *Server) serveWorkspaceBrowse(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeNativeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "GET required"})
+		return
+	}
+	raw := strings.TrimSpace(r.URL.Query().Get("path"))
+	if raw == "" {
+		if s.workDir != "" {
+			raw = s.workDir
+		} else {
+			raw = "."
+		}
+	}
+	abs, err := resolveUserPath(raw)
+	if err != nil {
+		writeNativeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	entries, err := os.ReadDir(abs)
+	if err != nil {
+		writeNativeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "无法读取目录: " + abs})
+		return
+	}
+	dirs := make([]wsDirEntry, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		// 跳过隐藏目录（.git/.idea…）与 Windows 系统目录（$RECYCLE.BIN 等）
+		if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "$") {
+			continue
+		}
+		dirs = append(dirs, wsDirEntry{Name: name, Path: filepath.Join(abs, name)})
+	}
+	sort.Slice(dirs, func(i, j int) bool {
+		return strings.ToLower(dirs[i].Name) < strings.ToLower(dirs[j].Name)
+	})
+	parent := filepath.Dir(abs)
+	if parent == abs {
+		parent = ""
+	}
+	writeNativeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"path":   abs,
+		"parent": parent,
+		"dirs":   dirs,
+		"roots":  s.workspaceRoots(),
+	})
+}
+
+// serveWorkspaceChange 把前端选中的目录应用到运行时工作区。
+func (s *Server) serveWorkspaceChange(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeNativeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+		return
+	}
+	var req struct {
+		Path string `json:"path"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil || strings.TrimSpace(req.Path) == "" {
+		writeNativeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "缺少 path"})
+		return
+	}
+	if s.agent == nil || s.agent.ChangeWorkDir == nil {
+		writeNativeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "当前核心未提供工作区切换能力"})
+		return
+	}
+	abs, err := s.agent.ChangeWorkDir(req.Path)
+	if err != nil {
+		writeNativeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	// 同步本层视图：/api/meta 的 workdir 与 /api/fs/* 的沙箱根目录
+	s.workDir = abs
+	s.sandbox.WorkDir = abs
+	writeNativeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": abs})
 }

@@ -19,6 +19,7 @@
     riskyTools: [],
     sessionAllowed: [],
     workspaceFiles: [],
+    workdir: '',
     currentPreviewPath: '',
     mentionMode: null, // 'file' | 'slash' | null
     mentionStartIdx: -1,
@@ -1021,6 +1022,9 @@
       const meta = await apiJSON('/api/meta');
       Platform.init(meta.mode || 'web');
       $('sbWorkdir').textContent = meta.workdir || 'workspace';
+      state.workdir = meta.workdir || '';
+      $('wsPath').textContent = meta.workdir || '—';
+      $('wsPath').title = meta.workdir || '';
       state.currentModel = meta.model || '';
       state.models = meta.models || [];
       state.permissionMode = meta.permission_mode || 'ask';
@@ -1332,7 +1336,7 @@
     else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') { e.preventDefault(); $('leftDock').classList.toggle('collapsed'); }
     else if (e.key === 'Escape') {
       hideMentionPopover(); $('modelPopover').hidden = true; CmdPalette.close();
-      ['newSessionModal', 'deleteModal'].forEach((id) => { if (!$(id).hidden) closeModal(id); });
+      ['newSessionModal', 'deleteModal', 'workspaceModal'].forEach((id) => { if (!$(id).hidden) closeModal(id); });
     }
   });
 
@@ -1402,7 +1406,7 @@
         if (el) el.addEventListener('click', () => this.call(map[id]));
       });
       const ws = $('btnSwitchWorkspace');
-      if (ws) ws.addEventListener('click', () => this.call('workspace.pick'));
+      if (ws) ws.addEventListener('click', () => WorkspacePicker.open());
     },
     async call(action) {
       if (!this.available) {
@@ -1415,15 +1419,102 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ action }),
         });
-        if (action === 'workspace.pick' && res.ok && res.path) {
-          $('wsPath').textContent = res.path;
-          toast('工作区已切换：' + res.path, 'success');
-        }
         return res;
       } catch (e) {
         toast('宿主调用失败：' + e.message, 'error');
         return { ok: false };
       }
+    },
+  };
+
+  // 工作区目录选择：桌面端弹原生目录对话框（workspace.pick），
+  // Web 端浏览器无法打开系统对话框，改用服务端目录浏览（/api/workspace/*）。
+  // 两端选完目录后都调用 /api/workspace/change，把目录交给 core 并刷新视图。
+  const WorkspacePicker = {
+    current: '',
+    async open() {
+      if (Platform.mode === 'desktop' && HostBridge.available) {
+        const res = await HostBridge.call('workspace.pick');
+        if (res && res.ok && res.path) await this.apply(res.path);
+        return;
+      }
+      openModal('workspaceModal');
+      await this.browse(state.workdir || '');
+    },
+    async apply(path) {
+      if (!path) return false;
+      try {
+        const res = await apiJSON('/api/workspace/change', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path }),
+        });
+        if (!res.ok) { toast('切换工作区失败：' + (res.error || '未知错误'), 'error'); return false; }
+        await loadMeta();
+        loadFileTree(); loadChanges(); loadWorkspaceFiles();
+        toast('工作区已切换：' + res.path, 'success');
+        return true;
+      } catch (e) {
+        toast('切换工作区失败：' + e.message, 'error');
+        return false;
+      }
+    },
+    async browse(path) {
+      const list = $('wsDirList');
+      list.innerHTML = '<div class="ws-dir-empty">读取目录中…</div>';
+      try {
+        const data = await apiJSON('/api/workspace/browse' + (path ? '?path=' + encodeURIComponent(path) : ''));
+        if (!data.ok) throw new Error(data.error || '无法读取目录');
+        this.current = data.path;
+        $('wsPathInput').value = data.path;
+        $('wsCurrentPath').textContent = data.path;
+        $('wsCurrentPath').title = data.path;
+
+        const roots = $('wsRoots');
+        roots.innerHTML = '';
+        (data.roots || []).forEach((r) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'ws-root' + (r.path === data.path ? ' active' : '');
+          btn.textContent = r.name;
+          btn.title = r.path;
+          btn.addEventListener('click', () => this.browse(r.path));
+          roots.appendChild(btn);
+        });
+
+        list.innerHTML = '';
+        const rows = [];
+        if (data.parent) rows.push({ name: '上一级', path: data.parent, up: true });
+        (data.dirs || []).forEach((d) => rows.push(d));
+        if (!rows.length) {
+          list.innerHTML = '<div class="ws-dir-empty">没有可进入的子目录</div>';
+          return;
+        }
+        rows.forEach((d) => {
+          const row = document.createElement('button');
+          row.type = 'button';
+          row.className = 'ws-dir-row' + (d.up ? ' ws-dir-up' : '');
+          row.title = d.path;
+          row.innerHTML = `<span class="ws-dir-icon">${d.up ? '↑' : ''}</span><span class="ws-dir-name">${escapeHtml(d.name)}</span>`;
+          row.addEventListener('click', () => this.browse(d.path));
+          list.appendChild(row);
+        });
+      } catch (e) {
+        list.innerHTML = `<div class="ws-dir-empty">${escapeHtml(e.message || '无法读取目录')}</div>`;
+      }
+    },
+    bind() {
+      $('wsGoBtn').addEventListener('click', () => this.browse($('wsPathInput').value.trim()));
+      $('wsPathInput').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); this.browse($('wsPathInput').value.trim()); }
+        e.stopPropagation();
+      });
+      $('wsCancelBtn').addEventListener('click', () => closeModal('workspaceModal'));
+      $('wsChooseBtn').addEventListener('click', async () => {
+        if (!this.current) return;
+        if (await this.apply(this.current)) closeModal('workspaceModal');
+      });
+      $('workspaceModal').addEventListener('click', (e) => { if (e.target.id === 'workspaceModal') closeModal('workspaceModal'); });
     },
   };
 
@@ -1453,7 +1544,7 @@
         { name: '清空插队队列', hint: 'Queue', run: async () => { try { await apiJSON('/api/chat/queue', { method: 'DELETE' }); updateQueueUI(0); } catch {} } },
         { name: '扩展：生成一个新插件方案', hint: '创造模式', run: () => Extensions.createPrompt() },
         { name: '添加附件', hint: '上传', run: () => $('fileInput').click() },
-        { name: '切换工作区目录', hint: '桌面', cap: 'host-fs', run: () => HostBridge.call('workspace.pick') },
+        { name: '切换工作区目录', hint: '工作区', run: () => WorkspacePicker.open() },
         { name: '窗口：最小化', hint: '桌面', cap: 'native-window', run: () => HostBridge.call('window.minimize') },
         { name: '窗口：最大化', hint: '桌面', cap: 'native-window', run: () => HostBridge.call('window.maximize') },
         { name: '关于 枢 / AXIS', hint: '品牌', run: () => toast('枢 / AXIS · 以循环为轴，编排工具、子代理与记忆', 'info') },
@@ -1689,6 +1780,7 @@
   CmdPalette.bind();
   DragDrop.bind();
   HostBridge.bind();
+  WorkspacePicker.bind();
   SessionTabs.render();
   Promise.all([loadMeta(), loadTools(), loadSessions(), loadWorkspaceFiles(), loadChanges()]).then(async () => {
     // 元数据已确定 mode，此时探测原生桥；成功则重算能力表点亮 App 专属入口。
