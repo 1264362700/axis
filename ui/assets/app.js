@@ -525,7 +525,9 @@
     });
   });
 
-  $('btnToggleLeft').addEventListener('click', () => $('leftDock').classList.toggle('collapsed'));
+  const toggleLeftDock = () => $('leftDock').classList.toggle('collapsed');
+  $('btnToggleLeft').addEventListener('click', toggleLeftDock);
+  $('btnDockToggle').addEventListener('click', toggleLeftDock);
   $('btnToggleRight').addEventListener('click', () => $('rightWorkbench').classList.toggle('collapsed'));
   $('btnCloseRight').addEventListener('click', () => $('rightWorkbench').classList.add('collapsed'));
   $('btnActTools').addEventListener('click', () => openWorkbenchTab('tools'));
@@ -911,6 +913,7 @@
       const item = document.createElement('div');
       item.className = 'session-item' + (s.id === state.currentSessionId ? ' active' : '');
       item.innerHTML = `
+        <svg class="session-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
         <div class="session-info"><div class="session-title">${escapeHtml(s.title)}</div><div class="session-sub">${escapeHtml(s.updated_at || '')}</div></div>
         <button class="session-del" type="button" title="删除会话">✕</button>`;
       item.addEventListener('click', (e) => { if (!e.target.closest('.session-del')) switchSession(s.id); });
