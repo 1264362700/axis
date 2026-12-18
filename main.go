@@ -528,11 +528,196 @@ func handleCommand(ag *agent2.Agent, input string) error {
 		fmt.Printf("RAG 状态: enable=%v dir=%v chunks=%v\n", st["enable"], st["dir"], st["chunks"])
 		return nil
 
+	case "/health":
+		health := ag.GetModelHealth()
+		if len(health) == 0 {
+			fmt.Println("暂无模型健康数据（未配置模型或未启用故障转移）")
+			return nil
+		}
+		fmt.Println("=== 模型健康与熔断状态 ===")
+		for _, h := range health {
+			state := "HEALTHY"
+			if h.CircuitOpen {
+				state = fmt.Sprintf("OPEN (until %s)", h.CooldownUntil.Format("15:04:05"))
+			}
+			fmt.Printf("- %-28s ok=%d fail=%d avg=%.0fms [%s]\n",
+				h.Model, h.Successes, h.Failures, h.AvgLatencyMs, state)
+		}
+		return nil
+
+	case "/lessons":
+		if ag.ExperienceStore == nil {
+			return fmt.Errorf("经验记忆功能未启用")
+		}
+		if len(args) == 0 {
+			items := ag.ExperienceStore.List("")
+			if len(items) == 0 {
+				fmt.Println("暂无历史经验记忆")
+				return nil
+			}
+			fmt.Printf("=== 跨会话经验记忆 (%d) ===\n", len(items))
+			for _, it := range items {
+				fmt.Printf("- [%s] (%s/%s hits=%d) %s\n", it.ID, it.Scope, it.Category, it.Hits, it.Lesson)
+			}
+			return nil
+		}
+		switch args[0] {
+		case "add":
+			if len(args) < 2 {
+				return fmt.Errorf("用法: /lessons add <经验内容>")
+			}
+			saved, err := ag.ExperienceStore.Remember(agent2.Experience{
+				Lesson:   strings.Join(args[1:], " "),
+				Category: "fact",
+			})
+			if err != nil {
+				return err
+			}
+			fmt.Printf("已记住经验 [%s]: %s\n", saved.ID, saved.Lesson)
+		case "del", "rm":
+			if len(args) < 2 {
+				return fmt.Errorf("用法: /lessons del <id>")
+			}
+			if !ag.ExperienceStore.Forget(args[1]) {
+				return fmt.Errorf("未找到经验 ID: %s", args[1])
+			}
+			fmt.Printf("已删除经验: %s\n", args[1])
+		default:
+			matched := ag.ExperienceStore.Recall(strings.Join(args, " "), 5)
+			if len(matched) == 0 {
+				fmt.Println("未找到匹配的历史经验")
+				return nil
+			}
+			for _, it := range matched {
+				fmt.Printf("- [%s] (%s/%s) %s\n", it.ID, it.Scope, it.Category, it.Lesson)
+			}
+		}
+		return nil
+
+	case "/checkpoint":
+		label := strings.Join(args, " ")
+		cp := ag.SaveCheckpoint(label)
+		fmt.Printf("已保存检查点: %s (%s, turns=%d, msgs=%d)\n", cp.ID, cp.Label, cp.TurnCount, cp.MessageCount)
+		return nil
+
+	case "/checkpoints":
+		cps := ag.ListCheckpoints()
+		if len(cps) == 0 {
+			fmt.Println("当前会话暂无检查点")
+			return nil
+		}
+		fmt.Printf("=== 时间旅行检查点 (%d) ===\n", len(cps))
+		for _, cp := range cps {
+			fmt.Printf("- %s [%s] turns=%d msgs=%d (%s)\n",
+				cp.ID, cp.Label, cp.TurnCount, cp.MessageCount, cp.CreatedAt.Format("15:04:05"))
+		}
+		return nil
+
+	case "/restore":
+		if len(args) == 0 {
+			return fmt.Errorf("用法: /restore <checkpoint_id>")
+		}
+		cp, err := ag.RestoreCheckpoint(args[0])
+		if err != nil {
+			return err
+		}
+		fmt.Printf("已回退到检查点 %s (%s)，原状态已自动备份为 auto:before-restore\n", cp.ID, cp.Label)
+		return nil
+
+	case "/fork":
+		if len(args) == 0 {
+			return fmt.Errorf("用法: /fork <checkpoint_id> [新会话标题]")
+		}
+		title := ""
+		if len(args) > 1 {
+			title = strings.Join(args[1:], " ")
+		}
+		newID, err := ag.ForkFromCheckpoint(args[0], title)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("已从检查点 %s 分叉并切换到新会话: %s\n", args[0], newID)
+		return nil
+
+	case "/cache":
+		if len(args) > 0 && args[0] == "clear" {
+			if ag.ToolCache != nil {
+				ag.ToolCache.InvalidateAll("cli")
+			}
+			fmt.Println("已清空只读工具缓存")
+			return nil
+		}
+		st := ag.ToolCacheStats()
+		fmt.Printf("只读工具缓存: entries=%d hits=%d misses=%d invalidations=%d\n",
+			st.Entries, st.Hits, st.Misses, st.Invalidations)
+		return nil
+
+	case "/dryrun":
+		if len(args) == 0 {
+			fmt.Printf("预演沙箱模式: %v (待提交暂存=%d)\n", ag.IsDryRun(), len(ag.ListStaged()))
+			return nil
+		}
+		switch strings.ToLower(args[0]) {
+		case "on", "true", "1":
+			ag.SetDryRun(true)
+			fmt.Println("已开启预演沙箱模式（写操作与命令将被暂存而不落盘）")
+		case "off", "false", "0":
+			ag.SetDryRun(false)
+			fmt.Println("已关闭预演沙箱模式")
+		default:
+			return fmt.Errorf("用法: /dryrun [on|off]")
+		}
+		return nil
+
+	case "/staged":
+		staged := ag.ListStaged()
+		if len(staged) == 0 {
+			fmt.Println("当前暂存队列为空")
+			return nil
+		}
+		fmt.Printf("=== 待提交暂存变更 (%d) ===\n", len(staged))
+		for _, s := range staged {
+			fmt.Printf("- %s [%s] %s\n", s.ID, s.Tier, s.Summary)
+		}
+		return nil
+
+	case "/commit":
+		results, err := ag.CommitStaged(context.Background())
+		if err != nil {
+			return err
+		}
+		if len(results) == 0 {
+			fmt.Println("当前无待提交的暂存变更")
+			return nil
+		}
+		for _, r := range results {
+			if r.Error != "" {
+				fmt.Printf("[FAIL] %s (%s): %s\n", r.ID, r.Summary, r.Error)
+			} else {
+				fmt.Printf("[OK]   %s (%s)\n", r.ID, r.Summary)
+			}
+		}
+		return nil
+
+	case "/discard":
+		n := ag.DiscardStaged()
+		fmt.Printf("已丢弃 %d 条暂存变更\n", n)
+		return nil
+
 	case "/help":
 		fmt.Println("内置命令：")
 		fmt.Println("  /cd [目录]                - 查看或切换当前工作区目录")
 		fmt.Println("  /mode [readonly|ask|auto] - 查看或切换权限模式")
 		fmt.Println("  /model [name]             - 查看或切换推理模型")
+		fmt.Println("  /health                   - 查看多模型健康度与熔断状态")
+		fmt.Println("  /lessons [add|del|关键词] - 管理或检索跨会话经验记忆")
+		fmt.Println("  /checkpoint [标签]        - 保存当前执行检查点")
+		fmt.Println("  /checkpoints              - 列出时间旅行检查点")
+		fmt.Println("  /restore <id>             - 回退到指定检查点")
+		fmt.Println("  /fork <id> [标题]         - 从检查点分叉出新会话")
+		fmt.Println("  /cache [clear]            - 查看或清空只读工具缓存")
+		fmt.Println("  /dryrun [on|off]          - 开关预演沙箱（暂存写操作）")
+		fmt.Println("  /staged | /commit | /discard - 查看、提交或丢弃暂存变更")
 		fmt.Println("  /undo                     - 撤销最近一次磁盘文件改动")
 		fmt.Println("  /rewind [n]               - 回退对话到第 n 轮用户消息之前")
 		fmt.Println("  /diff                     - 查看工作区 Git 变更摘要")

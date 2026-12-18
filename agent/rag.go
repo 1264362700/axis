@@ -86,7 +86,7 @@ func (s *OpenAIEmbeddingService) Embed(ctx context.Context, texts []string) ([][
 	if err != nil {
 		return nil, fmt.Errorf("序列化 embedding 请求失败: %w", err)
 	}
-	url := s.BaseURL + "/v1/embeddings"
+	url := buildOpenAIEndpoint(s.BaseURL, "/v1/embeddings")
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("创建 embedding 请求失败: %w", err)

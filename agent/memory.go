@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -64,6 +65,9 @@ func (m *MemoryStore) loadAll() error {
 		if err := json.Unmarshal(data, &s); err != nil {
 			continue
 		}
+		if strings.TrimSpace(s.ID) == "" {
+			continue
+		}
 		m.sessions[s.ID] = &s
 	}
 	return nil
@@ -103,7 +107,15 @@ func (m *MemoryStore) save(s *Session) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0644)
+	tmpPath := path + ".tmp"
+	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
+		return os.WriteFile(path, data, 0644)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return os.WriteFile(path, data, 0644)
+	}
+	return nil
 }
 
 // Get 获取会话

@@ -89,6 +89,21 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/fs/read", s.handleFSRead)
 	mux.HandleFunc("GET /api/fs/diff", s.handleFSDiff)
 
+	mux.HandleFunc("GET /api/health/models", s.handleModelHealth)
+	mux.HandleFunc("GET /api/cache/stats", s.handleCacheStats)
+	mux.HandleFunc("DELETE /api/cache", s.handleCacheClear)
+	mux.HandleFunc("GET /api/experiences", s.handleExperiencesGet)
+	mux.HandleFunc("POST /api/experiences", s.handleExperiencesAdd)
+	mux.HandleFunc("DELETE /api/experiences/{id}", s.handleExperiencesDelete)
+	mux.HandleFunc("GET /api/checkpoints", s.handleCheckpointsList)
+	mux.HandleFunc("POST /api/checkpoints", s.handleCheckpointsSave)
+	mux.HandleFunc("POST /api/checkpoints/restore", s.handleCheckpointsRestore)
+	mux.HandleFunc("POST /api/checkpoints/fork", s.handleCheckpointsFork)
+	mux.HandleFunc("GET /api/dryrun", s.handleDryRunGet)
+	mux.HandleFunc("POST /api/dryrun", s.handleDryRunSet)
+	mux.HandleFunc("POST /api/dryrun/commit", s.handleDryRunCommit)
+	mux.HandleFunc("POST /api/dryrun/discard", s.handleDryRunDiscard)
+
 	return mux
 }
 
@@ -117,6 +132,9 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 		"session_allowed":    s.agent.GetSessionAllowed(),
 		"context_tokens":     s.agent.EstimateContextTokens(),
 		"max_context_tokens": s.agent.MaxContextTokens,
+		"dry_run":            s.agent.IsDryRun(),
+		"staged_count":       len(s.agent.ListStaged()),
+		"cache_stats":        s.agent.ToolCacheStats(),
 	})
 }
 
@@ -187,7 +205,7 @@ func (s *Server) handlePermissionsSet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTools(w http.ResponseWriter, r *http.Request) {
-	defs := s.agent.GetToolDefinitions()
+	defs := s.agent.GetAllToolDefinitions()
 	type toolInfo struct {
 		Name        string `json:"name"`
 		Description string `json:"description"`
@@ -490,12 +508,14 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	prevInjected := s.agent.OnInputInjected
 	prevReasoning := s.agent.OnReasoningChunk
 	prevSteps := s.agent.OnStepsUpdate
+	prevFailover := s.agent.OnModelFailover
 	defer func() {
 		s.agent.OnToolEvent = prevEvent
 		s.agent.OnToolConfirm = prevConfirm
 		s.agent.OnInputInjected = prevInjected
 		s.agent.OnReasoningChunk = prevReasoning
 		s.agent.OnStepsUpdate = prevSteps
+		s.agent.OnModelFailover = prevFailover
 		s.agent.ClearQueuedInputs()
 	}()
 
@@ -521,6 +541,10 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 
 	s.agent.OnStepsUpdate = func(steps []agent2.TaskStep) {
 		sendEvent("steps", map[string]interface{}{"steps": steps})
+	}
+
+	s.agent.OnModelFailover = func(ev agent2.FailoverEvent) {
+		sendEvent("failover", ev)
 	}
 
 	s.agent.OnInputInjected = func(in agent2.QueuedInput) {
@@ -636,4 +660,147 @@ func writeJSON(w http.ResponseWriter, status int, v interface{}) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func (s *Server) handleModelHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]interface{}{"models": s.agent.GetModelHealth()})
+}
+
+func (s *Server) handleCacheStats(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.agent.ToolCacheStats())
+}
+
+func (s *Server) handleCacheClear(w http.ResponseWriter, r *http.Request) {
+	if s.agent.ToolCache != nil {
+		s.agent.ToolCache.InvalidateAll("api")
+	}
+	writeJSON(w, http.StatusOK, s.agent.ToolCacheStats())
+}
+
+func (s *Server) handleExperiencesGet(w http.ResponseWriter, r *http.Request) {
+	if s.agent.ExperienceStore == nil {
+		writeJSON(w, http.StatusOK, map[string]interface{}{"experiences": []interface{}{}})
+		return
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	var items []agent2.Experience
+	if q != "" {
+		items = s.agent.ExperienceStore.Recall(q, 20)
+	} else {
+		items = s.agent.ExperienceStore.List("")
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"experiences": items})
+}
+
+func (s *Server) handleExperiencesAdd(w http.ResponseWriter, r *http.Request) {
+	if s.agent.ExperienceStore == nil {
+		http.Error(w, "经验记忆功能未启用", http.StatusBadRequest)
+		return
+	}
+	var req agent2.Experience
+	if err := readJSONBody(r, &req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	saved, err := s.agent.ExperienceStore.Remember(req)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, saved)
+}
+
+func (s *Server) handleExperiencesDelete(w http.ResponseWriter, r *http.Request) {
+	if s.agent.ExperienceStore == nil {
+		http.Error(w, "经验记忆功能未启用", http.StatusBadRequest)
+		return
+	}
+	id := r.PathValue("id")
+	if !s.agent.ExperienceStore.Forget(id) {
+		http.Error(w, "经验不存在", http.StatusNotFound)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (s *Server) handleCheckpointsList(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]interface{}{"checkpoints": s.agent.ListCheckpoints()})
+}
+
+func (s *Server) handleCheckpointsSave(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Label string `json:"label"`
+	}
+	_ = readJSONBody(r, &req)
+	cp := s.agent.SaveCheckpoint(req.Label)
+	writeJSON(w, http.StatusOK, cp)
+}
+
+func (s *Server) handleCheckpointsRestore(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := readJSONBody(r, &req); err != nil || strings.TrimSpace(req.ID) == "" {
+		http.Error(w, "请提供检查点 id", http.StatusBadRequest)
+		return
+	}
+	cp, err := s.agent.RestoreCheckpoint(req.ID)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, cp)
+}
+
+func (s *Server) handleCheckpointsFork(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID    string `json:"id"`
+		Title string `json:"title"`
+	}
+	if err := readJSONBody(r, &req); err != nil || strings.TrimSpace(req.ID) == "" {
+		http.Error(w, "请提供检查点 id", http.StatusBadRequest)
+		return
+	}
+	newID, err := s.agent.ForkFromCheckpoint(req.ID, req.Title)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"session_id": newID})
+}
+
+func (s *Server) handleDryRunGet(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"enabled": s.agent.IsDryRun(),
+		"staged":  s.agent.ListStaged(),
+	})
+}
+
+func (s *Server) handleDryRunSet(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := readJSONBody(r, &req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	s.agent.SetDryRun(req.Enabled)
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"enabled": s.agent.IsDryRun(),
+		"staged":  s.agent.ListStaged(),
+	})
+}
+
+func (s *Server) handleDryRunCommit(w http.ResponseWriter, r *http.Request) {
+	results, err := s.agent.CommitStaged(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"results": results})
+}
+
+func (s *Server) handleDryRunDiscard(w http.ResponseWriter, r *http.Request) {
+	n := s.agent.DiscardStaged()
+	writeJSON(w, http.StatusOK, map[string]int{"discarded": n})
 }

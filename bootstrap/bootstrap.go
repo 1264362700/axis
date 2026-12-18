@@ -177,6 +177,11 @@ func NewAgent(ctx context.Context, opts Options) (*agent2.Agent, error) {
 		if os.Getenv("SYSTEM_PROMPT") == "" {
 			_ = ag.SetSystemPrompt(agent2.ComposeSystemPrompt(abs))
 		}
+		ag.EnableExperiences("", abs)
+		ag.EnableSkills()
+		if ag.ToolCache != nil {
+			ag.ToolCache.InvalidateAll("chdir")
+		}
 		return abs, nil
 	}
 
@@ -228,6 +233,10 @@ func NewAgent(ctx context.Context, opts Options) (*agent2.Agent, error) {
 			log.Warn("多智能体初始化失败", "err", err)
 		}
 	}
+
+	ag.EnableSkills()
+	ag.EnableExperiences("", ag.WorkDir)
+	ag.EnableModelFailover(60 * time.Second)
 
 	return ag, nil
 }

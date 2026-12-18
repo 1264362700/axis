@@ -3,8 +3,10 @@ package agent
 import (
 	"agent/tool"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -100,6 +102,7 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 	if err != nil {
 		log.Error("获取插件失败", "plugin", name, "err", err)
 		a.Metrics.RecordTool(name, 0, err)
+		a.RecordTrace(TraceEvent{Type: "tool_completed", Tool: name, Status: "not_found", Detail: err.Error()})
 		emit("error", err.Error())
 		return Message{
 			Role:       "tool",
@@ -107,6 +110,19 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 			Message:    fmt.Sprintf("未找到插件, plugin: %s, reason: %s", name, err),
 		}
 	}
+
+	// 1.5 内核级工具入参 Schema 预校验（先于风控与执行拦截无效参数）
+	if valErr := validateToolArguments(t.Definition(), args); valErr != nil {
+		a.Metrics.RecordTool(name, 0, valErr)
+		a.RecordTrace(TraceEvent{Type: "tool_validated", Tool: name, Status: "invalid", Detail: valErr.Error()})
+		emit("error", "参数校验失败: "+valErr.Error())
+		return Message{
+			Role:       "tool",
+			ToolCallID: c.ID,
+			Message:    fmt.Sprintf("工具参数校验失败（未执行）, plugin: %s, reason: %s。请严格按照工具参数 Schema 修正后重试。", name, valErr),
+		}
+	}
+	a.RecordTrace(TraceEvent{Type: "tool_validated", Tool: name, Status: "ok", Detail: args})
 
 	// 2. 四级确定性风控门禁（L3 硬拦截 / ReadOnly 拦截 L1+L2 / L2 强制逐次审批 / L1 按模式与作用域白名单管控）
 	dec := a.EvaluateToolRisk(c)
@@ -119,6 +135,18 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 			Role:       "tool",
 			ToolCallID: c.ID,
 			Message:    "安全策略硬拦截（禁止执行）：" + dec.Reason,
+		}
+	}
+
+	if (dec.Tier == RiskL1Elevated || dec.Tier == RiskL2Critical) && a.IsDryRun() {
+		act := a.DryRun.Stage(c, dec)
+		a.RecordAudit(name, dec.Tier, "staged", act.Summary, args)
+		a.RecordTrace(TraceEvent{Type: "tool_staged", Tool: name, Status: "dry_run", Detail: act.Summary})
+		emit("done", "[DRY-RUN STAGED] "+act.Summary)
+		return Message{
+			Role:       "tool",
+			ToolCallID: c.ID,
+			Message:    fmt.Sprintf("【预演模式已暂存】操作 %s（%s）已加入待提交变更队列（ID: %s），未实际写入磁盘或执行命令。请继续完成规划并向用户汇总全部待提交变更。", name, act.Summary, act.ID),
 		}
 	}
 
@@ -161,6 +189,7 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 				}
 			} else {
 				emit("confirm", dec.Tier+":"+dec.Reason)
+				a.RecordTrace(TraceEvent{Type: "approval_requested", Tool: name, Status: dec.Tier, Detail: dec.Reason})
 				a.setRunPhase(RunPhaseWaitingConfirm, 0, 0, []string{name})
 				var approved bool
 				var reason string
@@ -172,6 +201,7 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 				a.setRunPhase(RunPhaseTooling, 0, 0, []string{name})
 				if ctx.Err() != nil {
 					a.RecordAudit(name, dec.Tier, "denied", "等待审批期间运行已中断", args)
+					a.RecordTrace(TraceEvent{Type: "approval_resolved", Tool: name, Status: "interrupted"})
 					emit("denied", "等待审批期间运行已中断")
 					return Message{
 						Role:       "tool",
@@ -183,6 +213,7 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 					log.Warn("工具调用被拒绝", "plugin", name, "tier", dec.Tier, "reason", reason)
 					a.Metrics.RecordTool(name, 0, fmt.Errorf("工具调用被人工拒绝: %s", reason))
 					a.RecordAudit(name, dec.Tier, "denied", reason, args)
+					a.RecordTrace(TraceEvent{Type: "approval_resolved", Tool: name, Status: "denied", Detail: reason})
 					emit("denied", reason)
 					return Message{
 						Role:       "tool",
@@ -190,6 +221,7 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 						Message:    "工具调用被人工拒绝：" + reason,
 					}
 				}
+				a.RecordTrace(TraceEvent{Type: "approval_resolved", Tool: name, Status: "approved"})
 			}
 		}
 		a.RecordAudit(name, dec.Tier, "allowed", dec.Reason, args)
@@ -206,6 +238,19 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 
 	// 3. 带独立超时与安全重试执行（仅 L0 只读工具在瞬态错误时重试；SubAgentTool 保留自身 180s 超时）
 	_, isSubAgent := t.(*SubAgentTool)
+	if dec.Tier == RiskL0Safe && !isSubAgent && a.ToolCache != nil && a.ToolCache.IsCacheable(name) {
+		if cached, ok := a.ToolCache.Get(name, args); ok {
+			emit("start", "")
+			a.Metrics.RecordTool(name, 0, nil)
+			a.RecordTrace(TraceEvent{Type: "tool_completed", Tool: name, Status: "cache_hit", Detail: "served from L0 cache"})
+			emit("done", truncLong(cached, 2000))
+			return Message{
+				Role:       "tool",
+				ToolCallID: c.ID,
+				Message:    cached,
+			}
+		}
+	}
 	singleTimeout := a.ToolTimeout
 	if singleTimeout <= 0 {
 		singleTimeout = defaultSingleToolTimeout
@@ -256,7 +301,15 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 	elapsed := time.Since(start)
 	a.Metrics.RecordTool(name, elapsed, execErr)
 
+	// 写/变更类工具执行后使只读缓存失效，防止后续读取到过期文件状态
+	if dec.Tier == RiskL1Elevated || dec.Tier == RiskL2Critical {
+		if a.ToolCache != nil {
+			a.ToolCache.InvalidateAll(name)
+		}
+	}
+
 	if panicked {
+		a.RecordTrace(TraceEvent{Type: "tool_completed", Tool: name, DurationMs: elapsed.Milliseconds(), Status: "panic", Detail: fmt.Sprintf("%v", execErr)})
 		emit("error", "工具内部异常（已拦截并交由模型分析）")
 		return Message{
 			Role:       "tool",
@@ -267,6 +320,7 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 
 	if execErr != nil {
 		log.Error("插件执行失败", "plugin", name, "err", execErr)
+		a.RecordTrace(TraceEvent{Type: "tool_completed", Tool: name, DurationMs: elapsed.Milliseconds(), Status: "error", Detail: execErr.Error()})
 		emit("error", execErr.Error())
 		return Message{
 			Role:       "tool",
@@ -276,12 +330,138 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 	}
 
 	log.Debug("插件执行成功", "plugin", name, "elapsed", elapsed)
+	a.RecordTrace(TraceEvent{Type: "tool_completed", Tool: name, DurationMs: elapsed.Milliseconds(), Status: "ok"})
+	fitResult := fitToolResult(name, result)
+	if dec.Tier == RiskL0Safe && !isSubAgent && a.ToolCache != nil && a.ToolCache.IsCacheable(name) {
+		a.ToolCache.Set(name, args, fitResult)
+	}
 	emit("done", truncLong(result, 2000))
 	return Message{
 		Role:       "tool",
 		ToolCallID: c.ID,
-		Message:    fitToolResult(name, result),
+		Message:    fitResult,
 	}
+}
+
+// validateToolArguments 根据 ToolDefinition.Parameters 对模型传入的 JSON 参数做确定性预校验。
+func validateToolArguments(def tool.ToolDefinition, rawArgs string) error {
+	if def.Parameters == nil {
+		return nil
+	}
+	trimmed := strings.TrimSpace(rawArgs)
+	if trimmed == "" {
+		trimmed = "{}"
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+		return fmt.Errorf("参数不是合法的 JSON: %w", err)
+	}
+	obj, ok := parsed.(map[string]any)
+	if !ok {
+		return fmt.Errorf("参数必须是 JSON 对象")
+	}
+
+	for _, reqKey := range toStringSlice(def.Parameters["required"]) {
+		v, exists := obj[reqKey]
+		if !exists || v == nil {
+			return fmt.Errorf("缺少必填参数: %s", reqKey)
+		}
+		if s, isStr := v.(string); isStr && strings.TrimSpace(s) == "" {
+			return fmt.Errorf("必填参数 %s 不能为空", reqKey)
+		}
+	}
+
+	props, _ := def.Parameters["properties"].(map[string]any)
+	for key, val := range obj {
+		if val == nil || props == nil {
+			continue
+		}
+		propSchema, ok := props[key].(map[string]any)
+		if !ok || propSchema == nil {
+			continue
+		}
+		if expectedType, _ := propSchema["type"].(string); expectedType != "" {
+			if err := checkJSONValueType(key, val, expectedType); err != nil {
+				return err
+			}
+		}
+		if enumVals := toInterfaceSlice(propSchema["enum"]); len(enumVals) > 0 {
+			if !matchesEnum(val, enumVals) {
+				return fmt.Errorf("参数 %s 的值不在允许范围 %v 内", key, enumVals)
+			}
+		}
+	}
+	return nil
+}
+
+func toStringSlice(v any) []string {
+	switch s := v.(type) {
+	case []string:
+		return s
+	case []any:
+		out := make([]string, 0, len(s))
+		for _, item := range s {
+			if str, ok := item.(string); ok {
+				out = append(out, str)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func toInterfaceSlice(v any) []any {
+	switch s := v.(type) {
+	case []any:
+		return s
+	case []string:
+		out := make([]any, len(s))
+		for i, item := range s {
+			out[i] = item
+		}
+		return out
+	}
+	return nil
+}
+
+func checkJSONValueType(key string, val any, expected string) error {
+	switch strings.ToLower(expected) {
+	case "string":
+		if _, ok := val.(string); !ok {
+			return fmt.Errorf("参数 %s 应为 string 类型", key)
+		}
+	case "boolean":
+		if _, ok := val.(bool); !ok {
+			return fmt.Errorf("参数 %s 应为 boolean 类型", key)
+		}
+	case "number":
+		if _, ok := val.(float64); !ok {
+			return fmt.Errorf("参数 %s 应为 number 类型", key)
+		}
+	case "integer":
+		f, ok := val.(float64)
+		if !ok || math.Trunc(f) != f {
+			return fmt.Errorf("参数 %s 应为 integer 类型", key)
+		}
+	case "array":
+		if _, ok := val.([]any); !ok {
+			return fmt.Errorf("参数 %s 应为 array 类型", key)
+		}
+	case "object":
+		if _, ok := val.(map[string]any); !ok {
+			return fmt.Errorf("参数 %s 应为 object 类型", key)
+		}
+	}
+	return nil
+}
+
+func matchesEnum(val any, allowed []any) bool {
+	for _, item := range allowed {
+		if fmt.Sprintf("%v", val) == fmt.Sprintf("%v", item) {
+			return true
+		}
+	}
+	return false
 }
 
 // safeExecuteTool 在独立 panic 隔离边界内执行工具，防止 panic 直接暴露给用户或击穿主进程。

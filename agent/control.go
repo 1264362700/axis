@@ -363,6 +363,7 @@ func (a *Agent) Interrupt(reason string) bool {
 	a.ctrlMu.Unlock()
 
 	cancel()
+	a.RecordTrace(TraceEvent{Type: "interrupt_requested", Detail: reason})
 	a.notifyRunState(a.GetRunStatus())
 	return true
 }
@@ -414,6 +415,10 @@ func (a *Agent) beginRun(parentCtx context.Context) (context.Context, func()) {
 	a.ctrlMu.Lock()
 	a.runCtrl = ctrl
 	a.ctrlMu.Unlock()
+	if !a.DisableTrace {
+		pruneOldTraces(a.traceDir(), defaultMaxTraceFiles)
+	}
+	a.RecordTrace(TraceEvent{Type: "run_started", RunID: ctrl.runID, Model: a.Model})
 	a.notifyRunState(a.GetRunStatus())
 
 	finish := func() {
@@ -461,6 +466,7 @@ func (a *Agent) triggerSteerCancel() bool {
 	if cancel != nil {
 		cancel()
 	}
+	a.RecordTrace(TraceEvent{Type: "steer_received"})
 	a.notifyRunState(a.GetRunStatus())
 	return true
 }

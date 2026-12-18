@@ -57,8 +57,40 @@ type Agent struct {
 
 	// ToolTimeout 单工具默认超时（<=0 时回退默认 60s；SubAgentTool 使用自身 180s 超时）。
 	ToolTimeout time.Duration `json:"-"`
+	// MaxRunDuration 单次 Run 的最大总时长预算（<=0 表示不限，默认 10m；超限触发软着陆总结）。
+	MaxRunDuration time.Duration `json:"-"`
 	// ToolMaxRetries 只读工具（L0_SAFE）瞬态失败最大重试次数。
 	ToolMaxRetries int `json:"tool_max_retries,omitempty"`
+
+	// Skills 渐进式技能注册表（由 EnableSkills 初始化）。
+	Skills *SkillRegistry `json:"-"`
+
+	// Router 多模型健康路由与自动故障转移器（由 EnableModelFailover 初始化）。
+	Router          *ModelRouter        `json:"-"`
+	OnModelFailover func(FailoverEvent) `json:"-"`
+
+	// ExperienceStore 跨会话经验与避坑记忆存储（由 EnableExperiences 初始化）。
+	ExperienceStore  *ExperienceStore `json:"-"`
+	EnableExperience bool             `json:"enable_experience"`
+
+	// Checkpoints 会话内时间旅行检查点管理器（支持保存、回退、分叉与 Diff）。
+	Checkpoints *CheckpointManager `json:"-"`
+
+	// ToolCache 确定性 L0 只读工具缓存（写操作自动失效）。
+	ToolCache *ToolCache `json:"-"`
+
+	// DryRun 预演沙箱管理器（拦截写操作进入暂存队列，支持一键原子提交或丢弃）。
+	DryRun *DryRunManager `json:"-"`
+
+	// ToolDiscovery 动态工具发现控制器（超出阈值时仅挂载核心工具，通过 search_tools 按需解锁）。
+	ToolDiscovery *ToolDiscovery `json:"-"`
+
+	// TraceDir 运行态 JSONL 轨迹目录（默认 ~/.goagent/traces）。
+	TraceDir string `json:"-"`
+	// DisableTrace 关闭磁盘轨迹记录。
+	DisableTrace bool `json:"-"`
+	// OnTraceEvent 轨迹事件实时回调。
+	OnTraceEvent func(ev TraceEvent) `json:"-"`
 
 	// OnToolConfirm 如果不为空，在执行高风险工具前会被调用（阻塞直到人工决定）。
 	// 返回 approved=false 表示本次不执行，工具结果会写“被拒绝”，模型据此调整。
@@ -205,6 +237,15 @@ func (a *Agent) NewSession(title string) error {
 	a.CurrentSession = a.MemoryStore.Create(title)
 	a.tokensUsed = 0
 	a.ClearSteps()
+	if a.Checkpoints != nil {
+		a.Checkpoints.Clear()
+	}
+	if a.ToolCache != nil {
+		a.ToolCache.InvalidateAll("new_session")
+	}
+	if a.ToolDiscovery != nil {
+		a.ToolDiscovery.ResetActivated()
+	}
 	a.Messages = []Message{
 		{
 			Role:    "system",
@@ -236,6 +277,15 @@ func (a *Agent) SwitchSession(id string) error {
 	a.CurrentSession = s
 	a.tokensUsed = 0
 	a.ClearSteps()
+	if a.Checkpoints != nil {
+		a.Checkpoints.Clear()
+	}
+	if a.ToolCache != nil {
+		a.ToolCache.InvalidateAll("switch_session")
+	}
+	if a.ToolDiscovery != nil {
+		a.ToolDiscovery.ResetActivated()
+	}
 	a.Messages = []Message{}
 	if len(s.Messages) > 0 {
 		a.Messages = append(a.Messages, s.Messages...)
@@ -402,14 +452,40 @@ func (a *Agent) prepareRunContext(ctx context.Context, input string) {
 		log.Warn("摘要修剪失败，回退普通修剪", "err", err)
 		a.trimMessage()
 	}
+	if a.EnableExperience && a.ExperienceStore != nil {
+		a.InjectExperiences(input)
+	}
 	if a.EnableRAG && a.AutoInjectRAG {
 		a.RetrieveAndInject(ctx, input)
 	}
 }
 
 func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Attachment, onChunk func(string)) (finalOut string, finalErr error) {
+	runStart := time.Now()
 	runCtx, finishRun := a.beginRun(ctx)
 	defer finishRun()
+
+	stopReason := "completed"
+	defer func() {
+		status := "ok"
+		detail := ""
+		if finalErr != nil {
+			status = "error"
+			detail = finalErr.Error()
+			if IsInterrupted(finalErr) {
+				stopReason = "interrupted"
+			} else if stopReason == "completed" {
+				stopReason = "error"
+			}
+		}
+		a.RecordTrace(TraceEvent{
+			Type:       "run_finished",
+			DurationMs: time.Since(runStart).Milliseconds(),
+			Status:     status,
+			Detail:     detail,
+			StopReason: stopReason,
+		})
+	}()
 
 	defer func() {
 		if r := recover(); r != nil {
@@ -419,10 +495,12 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 			}
 			log.Error("Agent 主循环捕获 panic，已拦截并交由模型诊断", "recover", r, "stack", stack)
 			if runCtx.Err() != nil {
+				stopReason = "interrupted"
 				finalOut = ""
 				finalErr = a.wrapInterruptError(runCtx.Err())
 				return
 			}
+			stopReason = "panic_recovered"
 			diagOut := a.recoverWithModelDiagnosis(runCtx, fmt.Sprintf("%v", r), onChunk)
 			finalOut = diagOut
 			finalErr = nil
@@ -432,6 +510,9 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 	userContent := input
 	if a.EnableFileMentions {
 		userContent = ExpandFileMentions(a.WorkDir, input)
+	}
+	if a.Checkpoints != nil {
+		a.saveCheckpointLocked(fmt.Sprintf("auto:turn-%d", countUserTurns(a.Messages)+1), true)
 	}
 	a.Messages = append(a.Messages, Message{
 		Role:        "user",
@@ -472,6 +553,11 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 	hardCap := maxSteps * 2
 	lastFP := ""
 	repeatCount := 0
+	var recentFPs []string
+	consecutiveErrRounds := 0
+	nearLimitWarned := false
+	durationExceeded := false
+	actualSteps := 0
 	extendBudget := func(delta int) {
 		if delta <= 0 || maxSteps >= hardCap {
 			return
@@ -484,9 +570,16 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 
 	for i := 0; i < maxSteps; i++ {
 		if runCtx.Err() != nil {
+			stopReason = "interrupted"
 			return "", a.wrapInterruptError(runCtx.Err())
 		}
+		if a.MaxRunDuration > 0 && time.Since(runStart) >= a.MaxRunDuration {
+			durationExceeded = true
+			break
+		}
+		actualSteps = i + 1
 		if a.TokenBudget > 0 && a.tokensUsed >= a.TokenBudget {
+			stopReason = "token_budget_exceeded"
 			return "", fmt.Errorf("会话 token 预算已用尽（预算 %d，已用 %d），请调大 TOKEN_BUDGET 或精简上下文", a.TokenBudget, a.tokensUsed)
 		}
 
@@ -500,16 +593,31 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 
 		// 循环内动态上下文压缩：单轮长工具链超过 MaxContextTokens 时自动压缩历史，防止撑爆窗口
 		if a.MaxContextTokens > 0 && estimateMessagesTokens(a.Messages) > a.MaxContextTokens {
+			beforeMsgs := len(a.Messages)
 			if err := a.TrimWithSummary(runCtx); err != nil {
 				log.Warn("循环内摘要压缩失败，回退普通修剪", "err", err)
 				a.trimMessage()
 			}
+			a.RecordTrace(TraceEvent{
+				Type:   "context_trimmed",
+				Step:   i + 1,
+				Detail: fmt.Sprintf("messages: %d -> %d", beforeMsgs, len(a.Messages)),
+			})
 			_ = a.saveMessages()
+		}
+
+		if maxSteps >= 4 && i == maxSteps-2 && !nearLimitWarned {
+			nearLimitWarned = true
+			a.Messages = append(a.Messages, Message{
+				Role:    "system",
+				Message: "【步数提醒】剩余可执行步数不多，请停止非必要的重复探索，尽快收敛并汇总当前结果。",
+			})
 		}
 
 		a.setRunPhase(RunPhaseThinking, i+1, maxSteps, nil)
 		stepCtx, finishStep := a.beginStep(runCtx)
 		stepStreamed := false
+		llmStart := time.Now()
 		reply, err := a.sendMessageStream(stepCtx, func(chunk string) {
 			stepStreamed = true
 			full.WriteString(chunk)
@@ -518,6 +626,22 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 			}
 		})
 		finishStep()
+		llmStatus := "ok"
+		llmDetail := ""
+		if err != nil {
+			llmStatus = "error"
+			llmDetail = err.Error()
+		} else if reply != nil && len(reply.ToolCalls) > 0 {
+			llmDetail = fmt.Sprintf("tool_calls=%d", len(reply.ToolCalls))
+		}
+		a.RecordTrace(TraceEvent{
+			Type:       "model_called",
+			Step:       i + 1,
+			Model:      a.Model,
+			DurationMs: time.Since(llmStart).Milliseconds(),
+			Status:     llmStatus,
+			Detail:     llmDetail,
+		})
 
 		if err != nil {
 			// 1. 实时插话（Steer）触发的软打断：保留已有部分文本并立即转向处理新指示
@@ -623,7 +747,7 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 		finishToolStep()
 		a.Messages = append(a.Messages, toolResults...)
 
-		// Doom Loop 检测：连续 3 轮完全相同的工具调用指纹时注入纠偏提示
+		// Doom Loop 检测：连续 3 轮相同指纹、A-B-A-B 交替死循环、或连续 3 轮工具全报错时注入纠偏提示
 		fp := toolCallFingerprint(reply.ToolCalls)
 		if fp == lastFP && fp != "" {
 			repeatCount++
@@ -633,11 +757,43 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 		}
 		if repeatCount >= 3 {
 			log.Warn("检测到连续重复工具调用，注入纠偏提示", "fingerprint", fp)
+			a.RecordTrace(TraceEvent{Type: "doom_loop_triggered", Step: i + 1, Status: "repeat", Detail: fp})
 			a.Messages = append(a.Messages, Message{
 				Role:    "system",
 				Message: "【系统纠偏】你已连续 3 轮执行完全相同的工具调用。请停止重复操作，更换排查思路、调整参数，或直接向用户说明当前遇到的阻塞原因。",
 			})
 			repeatCount = 0
+		}
+
+		if fp != "" {
+			recentFPs = append(recentFPs, fp)
+			if len(recentFPs) > 4 {
+				recentFPs = recentFPs[len(recentFPs)-4:]
+			}
+			if len(recentFPs) == 4 && recentFPs[0] == recentFPs[2] && recentFPs[1] == recentFPs[3] && recentFPs[0] != recentFPs[1] {
+				log.Warn("检测到 A-B-A-B 交替工具循环，注入纠偏提示", "fpA", recentFPs[0], "fpB", recentFPs[1])
+				a.RecordTrace(TraceEvent{Type: "doom_loop_triggered", Step: i + 1, Status: "alternating", Detail: recentFPs[0] + " <-> " + recentFPs[1]})
+				a.Messages = append(a.Messages, Message{
+					Role:    "system",
+					Message: "【系统纠偏】检测到你在两个工具操作间交替循环且未取得新进展。请停止重复切换，直接基于已有信息收敛答案或说明阻塞原因。",
+				})
+				recentFPs = nil
+			}
+		}
+
+		if allToolErrors(toolResults) {
+			consecutiveErrRounds++
+			if consecutiveErrRounds >= 3 {
+				log.Warn("检测到连续多轮工具全部失败，注入刹车提示", "rounds", consecutiveErrRounds)
+				a.RecordTrace(TraceEvent{Type: "doom_loop_triggered", Step: i + 1, Status: "consecutive_errors"})
+				a.Messages = append(a.Messages, Message{
+					Role:    "system",
+					Message: "【系统纠偏】工具已连续多轮执行失败，请停止盲目重试，分析根因或直接如实向用户说明阻塞原因。",
+				})
+				consecutiveErrRounds = 0
+			}
+		} else {
+			consecutiveErrRounds = 0
 		}
 
 		_ = a.saveMessages()
@@ -652,7 +808,65 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 		}
 	}
 
-	return "", fmt.Errorf("超出循环次数上限: %d次", a.MaxStep)
+	// 步数上限或运行总时长软着陆：禁止继续调用工具，请求模型汇总已完成内容与未完成原因，避免直接报错丢弃前序工作
+	wrapPrompt := "【步数上限软着陆】已达到本轮工具调用步数上限，请不要再调用任何工具，直接基于目前已收集到的全部信息与结果，清晰总结已完成的工作、当前结论以及尚未完成的部分（如有）。"
+	if durationExceeded {
+		stopReason = "max_duration_wrapup"
+		wrapPrompt = "【运行超时软着陆】已达到单次运行最长时长预算，请不要再调用任何工具，直接基于目前已收集到的全部信息与结果，清晰总结已完成的工作、当前结论以及尚未完成的部分（如有）。"
+		log.Warn("达到运行总时长预算，触发无工具软着陆总结", "max_duration", a.MaxRunDuration)
+	} else {
+		stopReason = "max_step_wrapup"
+		log.Warn("达到步数上限，触发无工具软着陆总结", "max_steps", maxSteps)
+	}
+	a.Messages = append(a.Messages, Message{
+		Role:    "system",
+		Message: wrapPrompt,
+	})
+	_ = a.saveMessages()
+	if full.Len() > 0 && onChunk != nil {
+		onChunk("\n\n")
+		full.WriteString("\n\n")
+	}
+	if actualSteps <= 0 {
+		actualSteps = maxSteps
+	}
+	a.setRunPhase(RunPhaseThinking, actualSteps, maxSteps, nil)
+	wrapReply, wrapErr := a.sendMessageStreamNoTools(runCtx, func(chunk string) {
+		full.WriteString(chunk)
+		if onChunk != nil {
+			onChunk(chunk)
+		}
+	})
+	if wrapErr == nil && wrapReply != nil && strings.TrimSpace(wrapReply.Message) != "" {
+		wrapReply.ToolCalls = nil
+		a.Messages = append(a.Messages, *wrapReply)
+		_ = a.saveMessages()
+		if onChunk != nil {
+			return full.String(), nil
+		}
+		return wrapReply.Message, nil
+	}
+	if durationExceeded {
+		return "", fmt.Errorf("超出单次运行最长时间预算: %s", a.MaxRunDuration)
+	}
+	return "", fmt.Errorf("超出循环次数上限: %d次", maxSteps)
+}
+
+func allToolErrors(results []Message) bool {
+	if len(results) == 0 {
+		return false
+	}
+	for _, r := range results {
+		msg := strings.TrimSpace(r.Message)
+		if !strings.HasPrefix(msg, "插件执行失败") &&
+			!strings.HasPrefix(msg, "工具参数校验失败") &&
+			!strings.HasPrefix(msg, "工具执行发生内部异常") &&
+			!strings.HasPrefix(msg, "安全策略") &&
+			!strings.HasPrefix(msg, "当前处于只读模式") {
+			return false
+		}
+	}
+	return true
 }
 
 // recoverWithModelDiagnosis 在主循环意外 panic 被拦截后，交由模型分析能否完成并向用户如实说明原因（绝不向用户输出 panic 堆栈）。
@@ -663,7 +877,7 @@ func (a *Agent) recoverWithModelDiagnosis(ctx context.Context, detail string, on
 	})
 	_ = a.saveMessages()
 
-	reply, err := a.sendMessageStream(ctx, onChunk)
+	reply, err := a.sendMessageStreamNoTools(ctx, onChunk)
 	if err == nil && reply != nil && strings.TrimSpace(reply.Message) != "" {
 		reply.ToolCalls = nil
 		a.Messages = append(a.Messages, *reply)
@@ -697,7 +911,8 @@ func (a *Agent) Register(t tool.Tool) error {
 	return nil
 }
 
-func (a *Agent) GetToolDefinitions() []ModelTool {
+// GetAllToolDefinitions 返回所有已注册工具的定义（按名称排序，不受动态发现过滤影响）。
+func (a *Agent) GetAllToolDefinitions() []ModelTool {
 	toolsMap := a.registry.GetAllTools()
 	names := make([]string, 0, len(toolsMap))
 	for name := range toolsMap {
@@ -712,6 +927,14 @@ func (a *Agent) GetToolDefinitions() []ModelTool {
 		})
 	}
 	return definitions
+}
+
+func (a *Agent) GetToolDefinitions() []ModelTool {
+	all := a.GetAllToolDefinitions()
+	if a.ToolDiscovery != nil {
+		return a.ToolDiscovery.FilterDefinitions(all)
+	}
+	return all
 }
 
 // NewAgent 构造 Agent，配置从环境变量读取：MODEL/MODELS/API_KEY/BASE_URL/MAX_STEP/SYSTEM_PROMPT
@@ -748,6 +971,7 @@ func NewAgent() *Agent {
 		EnableFileMentions: true,
 		TokenBudget:        tokenBudget,
 		ToolTimeout:        60 * time.Second,
+		MaxRunDuration:     10 * time.Minute,
 		ToolMaxRetries:     1,
 		PermissionMode:     PermissionAsk,
 		sessionAllowed:     make(map[string]bool),
@@ -763,6 +987,9 @@ func NewAgent() *Agent {
 		registry:     tool.NewToolRegistry(),
 		EnableMemory: false,
 		Metrics:      NewMetrics(),
+		Checkpoints:  NewCheckpointManager(defaultMaxCheckpoints),
+		ToolCache:    NewToolCache(defaultToolCacheTTL, defaultToolCacheMaxEntries),
+		DryRun:       NewDryRunManager(),
 	}
 }
 

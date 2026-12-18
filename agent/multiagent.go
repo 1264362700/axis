@@ -22,7 +22,7 @@ import (
 
 const (
 	subAgentTaskTimeout = 180 * time.Second // 单个子任务超时
-	subAgentMaxStep     = 6                 // 子 Agent 最大推理步数
+	subAgentMaxStep     = 12                // 子 Agent 最大推理步数
 )
 
 // SubAgentTool 把一个子 Agent 包装成工具。
@@ -202,6 +202,11 @@ func (a *Agent) EnableMultiAgent() error {
 			return fmt.Errorf("注册专家 %s 失败: %w", role.Name, err)
 		}
 	}
-	log.Info("多智能体模式已启用", "agents", "researcher/coder/reviewer")
+	if _, err := a.registry.GetTool("run_pipeline"); err != nil {
+		if err := a.Register(&RunPipelineTool{parent: a}); err != nil {
+			return fmt.Errorf("注册流水线工具失败: %w", err)
+		}
+	}
+	log.Info("多智能体模式已启用", "agents", "researcher/coder/reviewer+run_pipeline")
 	return nil
 }

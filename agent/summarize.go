@@ -76,8 +76,18 @@ func (s *Summarizer) Summarize(ctx context.Context, messages []Message) (string,
 
 摘要：`, history.String())
 
+	targetModel := s.Agent.Model
+	targetBaseURL := s.Agent.BaseUrl
+	targetAPIKey := s.Agent.ApiKey
+	if s.Agent.Router != nil {
+		if roleModel := s.Agent.Router.ModelForRole("summarize"); roleModel != "" {
+			targetModel = roleModel
+			targetBaseURL, targetAPIKey = s.Agent.resolveModelEndpoint(roleModel)
+		}
+	}
+
 	reqBody := CatRequest{
-		Model: s.Agent.Model,
+		Model: targetModel,
 		Messages: []interface{}{
 			map[string]interface{}{
 				"role":    "system",
@@ -96,13 +106,13 @@ func (s *Summarizer) Summarize(ctx context.Context, messages []Message) (string,
 		return "", fmt.Errorf("序列化失败: %w", err)
 	}
 
-	url := s.Agent.BaseUrl + "/v1/chat/completions"
+	url := buildOpenAIEndpoint(targetBaseURL, "/v1/chat/completions")
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewBuffer(jsonData))
 	if err != nil {
 		return "", fmt.Errorf("创建请求失败: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+s.Agent.ApiKey)
+	req.Header.Set("Authorization", "Bearer "+targetAPIKey)
 
 	client := s.Agent.httpClient()
 	resp, err := client.Do(req)
@@ -116,7 +126,7 @@ func (s *Summarizer) Summarize(ctx context.Context, messages []Message) (string,
 		return "", fmt.Errorf("读取响应失败: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("摘要 API 返回 HTTP %d: %s", resp.StatusCode, truncate(string(body), 200))
+		return "", fmt.Errorf("摘要服务错误 (HTTP %d): %s", resp.StatusCode, formatFriendlyAPIError(resp.StatusCode, string(body)))
 	}
 
 	var catResp CatResponse
