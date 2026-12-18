@@ -495,7 +495,7 @@ func TestModelsSyncStoreFetchEndpoints(t *testing.T) {
 		}
 	}
 
-	// 2. 指定端点拉取：非法 scheme 与缺失端点都要 400，合法端点但 Core 未合入时给出明确提示。
+	// 2. 指定端点拉取：非法 scheme 与缺失端点都要 400；合法端点用本地 404 mock，离线且两种核心都适用。
 	for _, body := range []string{`{"base_url":""}`, `{"base_url":"ftp://x/v1"}`} {
 		rec = httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/models/fetch", bytes.NewBufferString(body)))
@@ -503,26 +503,45 @@ func TestModelsSyncStoreFetchEndpoints(t *testing.T) {
 			t.Fatalf("expected 400 for %s, got %d: %s", body, rec.Code, rec.Body.String())
 		}
 	}
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer bad.Close()
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/models/fetch", bytes.NewBufferString(`{"base_url":"https://example.com/v1","api_key":"sk-test"}`)))
-	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "FetchRemoteModelsFrom") {
-		t.Fatalf("expected explicit missing-core hint, got %d %s", rec.Code, rec.Body.String())
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/models/fetch", bytes.NewBufferString(`{"base_url":"`+bad.URL+`/v1","api_key":"sk-test"}`)))
+	fetchBody := rec.Body.String()
+	// 核心未合入 FetchRemoteModelsFrom 时给 400 明确提示；核心已合入时实际拉取失败返回 502。
+	if rec.Code == http.StatusBadRequest && !strings.Contains(fetchBody, "FetchRemoteModelsFrom") {
+		t.Fatalf("expected explicit missing-core hint, got %s", fetchBody)
+	} else if rec.Code != http.StatusBadRequest && rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 400 (missing core) or 502 (core fetch failed), got %d %s", rec.Code, fetchBody)
 	}
-	if strings.Contains(rec.Body.String(), "sk-test") {
-		t.Fatalf("api key leaked: %s", rec.Body.String())
+	if strings.Contains(fetchBody, "sk-test") {
+		t.Fatalf("api key leaked: %s", fetchBody)
 	}
 
-	// 3. 持久化启用：Core 未合入时 400 且状态保持 false。
+	// 3. 持久化启用：核心未合入时 400 明确提示；核心已合入时 200 且状态转为 true。
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/models/store", nil))
-	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "EnableModelStore") {
-		t.Fatalf("expected explicit missing-core hint, got %d %s", rec.Code, rec.Body.String())
+	storeBody := rec.Body.String()
+	if rec.Code == http.StatusBadRequest && !strings.Contains(storeBody, "EnableModelStore") {
+		t.Fatalf("expected explicit missing-core hint, got %s", storeBody)
+	} else if rec.Code != http.StatusBadRequest && rec.Code != http.StatusOK {
+		t.Fatalf("unexpected store status %d: %s", rec.Code, storeBody)
+	}
+	wantState := `"persistent":false`
+	if rec.Code == http.StatusOK {
+		wantState = `"persistent":true`
 	}
 	for _, path := range []string{"/api/models", "/api/meta"} {
 		rec = httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
-		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"persistent":false`) && !strings.Contains(rec.Body.String(), `"model_store":false`) {
-			t.Fatalf("expected disabled store state from %s: %d %s", path, rec.Code, rec.Body.String())
+		want := wantState
+		if path == "/api/meta" {
+			want = strings.Replace(wantState, "persistent", "model_store", 1)
+		}
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), want) {
+			t.Fatalf("expected %s from %s: %d %s", want, path, rec.Code, rec.Body.String())
 		}
 	}
 }

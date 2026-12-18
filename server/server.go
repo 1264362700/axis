@@ -342,7 +342,8 @@ func (s *Server) syncModels(ctx context.Context) ([]string, error) {
 	}
 	added := make([]string, 0, len(items))
 	for _, it := range items {
-		id := strings.TrimSpace(it.ID)
+		// 本分支 Core 的 FetchRemoteModels 返回 []string（模型 ID 列表）。
+		id := strings.TrimSpace(it)
 		if id == "" || local[id] {
 			continue
 		}
