@@ -329,6 +329,10 @@
     delete_file: { label: '删除了文件', icon: 'edit' },
     mkdir: { label: '创建了目录', icon: 'folder' },
     http_get: { label: '请求了网页', icon: 'globe' },
+    http_request: { label: '发起了 HTTP 请求', icon: 'globe' },
+    multi_edit: { label: '批量编辑了文件', icon: 'edit' },
+    move_file: { label: '移动了文件', icon: 'edit' },
+    copy_file: { label: '复制了文件', icon: 'edit' },
     git_inspect: { label: '检查了 Git 仓库', icon: 'terminal' },
     sys_inspect: { label: '检查了系统信息', icon: 'terminal' },
     clipboard: { label: '访问了剪贴板', icon: 'file' },
@@ -1115,12 +1119,14 @@
 
   // 模型配置面板：查看端点、添加自定义模型（名称 / Base URL / API Key）、切换与移除
   const Models = {
-    data: { current: '', models: [], endpoints: [], remote: [], filter: '' },
+    data: { current: '', models: [], endpoints: [], remote: [], filter: '', persistent: false },
     apply(data) {
-      // 远端模型列表由 /api/models/remote 单独维护，本地增删接口的响应不含该字段，需保留。
+      // 远端模型列表 / 端点配置 / 持久化状态由各接口分别维护，响应缺字段时沿用现有值。
       const remote = this.data.remote || [];
       const filter = this.data.filter || '';
-      this.data = { current: data.current || '', models: data.models || [], endpoints: data.endpoints || [], remote, filter };
+      const endpoints = data.endpoints || this.data.endpoints || [];
+      const persistent = typeof data.persistent === 'boolean' ? data.persistent : (this.data.persistent || false);
+      this.data = { current: data.current || '', models: data.models || [], endpoints, remote, filter, persistent };
       state.currentModel = this.data.current;
       state.models = this.data.models;
       renderModelList();
@@ -1135,7 +1141,7 @@
     },
     render() {
       const el = $('wb-models'); if (!el) return;
-      const { current, models, endpoints, remote } = this.data;
+      const { current, models, endpoints, remote, persistent } = this.data;
       const epMap = new Map((endpoints || []).map((e) => [e.model, e]));
       const list = models.map((m) => {
         const ep = epMap.get(m) || {};
@@ -1162,13 +1168,25 @@
         </div>` : '';
       el.innerHTML = `
         <div class="pane-toolbar"><div><div class="section-title">模型配置</div>
-          <div class="pane-sub">当前模型：<code>${escapeHtml(current || '未配置')}</code> · 自定义端点仅保存在当前运行进程</div></div>
+          <div class="pane-sub">当前模型：<code>${escapeHtml(current || '未配置')}</code> · ${persistent ? '<span class="model-badge ok">已启用 models.json 持久化</span>' : '自定义端点仅保存在当前运行进程'}</div></div>
           <div class="model-toolbar-actions">
             <button class="ghost-btn" id="btnModelsFetch" type="button">获取服务端模型</button>
+            <button class="ghost-btn" id="btnModelsSync" type="button">同步到可选列表</button>
+            ${persistent ? '' : '<button class="ghost-btn" id="btnModelsStore" type="button">启用持久化</button>'}
             <button class="ghost-btn" id="btnModelsRefresh" type="button">刷新</button>
           </div></div>
         <div class="model-cards">${list}</div>
         ${remoteBlock}
+        <div class="model-remote">
+          <div class="section-title">从指定端点获取模型列表</div>
+          <div class="pane-sub">仅拉取 <code>GET /v1/models</code> 列表，不改动当前生效端点；密钥只用于本次请求。</div>
+          <input type="text" id="modelFetchBase" placeholder="Base URL，如 https://api.example.com/v1" autocomplete="off" spellcheck="false">
+          <input type="password" id="modelFetchKey" placeholder="API Key（可选，仅本次请求使用）" autocomplete="off">
+          <div class="model-add-foot">
+            <span class="pane-sub">需核心提供 FetchRemoteModelsFrom 能力。</span>
+            <button class="ghost-btn" id="btnModelsFetchFrom" type="button">拉取列表</button>
+          </div>
+        </div>
         <div class="model-add">
           <div class="section-title">添加模型</div>
           <input type="text" id="modelAddName" placeholder="模型名称，如 deepseek-chat" autocomplete="off" spellcheck="false">
@@ -1182,6 +1200,9 @@
       el.onclick = async (e) => {
         if (e.target.id === 'btnModelsRefresh') { this.load(); return; }
         if (e.target.id === 'btnModelsFetch') { await this.fetchRemote(); return; }
+        if (e.target.id === 'btnModelsSync') { await this.sync(); return; }
+        if (e.target.id === 'btnModelsStore') { await this.enableStore(); return; }
+        if (e.target.id === 'btnModelsFetchFrom') { await this.fetchFrom(); return; }
         if (e.target.id === 'btnAddModel') { await this.add(); return; }
         const addRemoteBtn = e.target.closest('[data-model-fetch-add]');
         if (addRemoteBtn) {
@@ -1228,18 +1249,65 @@
         box.insertAdjacentHTML('beforeend', `<div class="pane-sub">仅显示前 ${shown.length} 个，共匹配 ${matched.length} 个，可输入关键词继续筛选</div>`);
       }
     },
+    // 兼容两种核心响应：模型 ID 字符串数组，或 {id,name,owned_by} 对象数组。
+    normalizeRemote(list) {
+      return (list || []).map((m) => (
+        typeof m === 'string'
+          ? { id: m }
+          : { id: (m && m.id) || '', name: (m && m.name) || '', owned_by: (m && m.owned_by) || '' }
+      )).filter((m) => m.id);
+    },
     async fetchRemote() {
       const btn = $('btnModelsFetch');
       if (btn) { btn.disabled = true; btn.textContent = '获取中…'; }
       try {
         const data = await apiJSON('/api/models/remote');
-        this.data.remote = data.models || [];
+        this.data.remote = this.normalizeRemote(data.models);
+        if (typeof data.persistent === 'boolean') this.data.persistent = data.persistent;
         this.data.filter = '';
         this.render();
         toast(`获取到 ${this.data.remote.length} 个服务端模型`, 'success');
       } catch (e) {
         toast('获取服务端模型失败: ' + e.message, 'error');
         if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = '获取服务端模型'; }
+      }
+    },
+    // 同步：拉取远端并增量并入可选列表，核心合入 SyncRemoteModels 后自动落盘。
+    async sync() {
+      const btn = $('btnModelsSync');
+      if (btn) { btn.disabled = true; btn.textContent = '同步中…'; }
+      try {
+        const data = await apiJSON('/api/models/sync', { method: 'POST' });
+        this.apply(data); this.render();
+        toast(`已同步 ${data.added || 0} 个新模型到可选列表`, 'success');
+      } catch (e) {
+        toast('同步失败: ' + e.message, 'error');
+        if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = '同步到可选列表'; }
+      }
+    },
+    // 持久化：启用核心的 ~/.goagent/models.json 存储；核心未合入时会给出明确提示。
+    async enableStore() {
+      try {
+        const data = await apiJSON('/api/models/store', { method: 'POST' });
+        this.apply(data); this.render();
+        toast('已启用模型配置持久化', 'success');
+      } catch (e) { toast('启用持久化失败: ' + e.message, 'error'); }
+    },
+    async fetchFrom() {
+      const base = (($('modelFetchBase') && $('modelFetchBase').value) || '').trim();
+      const key = (($('modelFetchKey') && $('modelFetchKey').value) || '').trim();
+      if (!base) { toast('请输入接口地址', 'info'); return; }
+      const btn = $('btnModelsFetchFrom');
+      if (btn) { btn.disabled = true; btn.textContent = '拉取中…'; }
+      try {
+        const data = await apiJSON('/api/models/fetch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ base_url: base, api_key: key }) });
+        this.data.remote = this.normalizeRemote(data.models);
+        this.data.filter = '';
+        this.render();
+        toast(`从指定端点获取到 ${this.data.remote.length} 个模型`, 'success');
+      } catch (e) {
+        toast('拉取失败: ' + e.message, 'error');
+        if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = '拉取列表'; }
       }
     },
     async addRemote(model) {
@@ -1313,6 +1381,9 @@
           <div class="metric-box"><div class="metric-label">失败数</div><div class="metric-val">${m.failed_requests}</div></div>
           <div class="metric-box"><div class="metric-label">平均延迟</div><div class="metric-val">${Math.round(m.avg_latency_ms || 0)} ms</div></div>
           <div class="metric-box"><div class="metric-label">Total Tokens</div><div class="metric-val">${m.total_tokens}</div></div>
+          <div class="metric-box"><div class="metric-label">缓存命中 Tokens</div><div class="metric-val">${m.cached_prompt_tokens || 0}</div></div>
+          <div class="metric-box"><div class="metric-label">缓存创建 Tokens</div><div class="metric-val">${m.cache_creation_tokens || 0}</div></div>
+          <div class="metric-box"><div class="metric-label">缓存命中率</div><div class="metric-val">${((m.cache_hit_rate || 0) * 100).toFixed(1)}%</div></div>
         </div>${rows}`;
     } catch {}
   }

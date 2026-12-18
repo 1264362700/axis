@@ -95,7 +95,7 @@ Core 通过统一事件总线与决策/环境回调将交互权交给上层或�
   - **对话与插话队列**：`POST /api/chat/stream`、`POST/DELETE /api/chat/queue`
   - **审批与上传**：`POST /api/confirm`、`POST /api/upload`
   - **元信息与可观测**：`GET /api/meta`、`GET /api/metrics`、`GET /api/health/models`、`GET /api/cache/stats`、`DELETE /api/cache`
-  - **模型、权限、工具与 Prompt**：`GET/POST /api/models`、`GET /api/models/remote`（拉取上游 `/v1/models` 模型列表）、`GET/POST /api/permissions`、`GET /api/tools`、`GET/POST /api/prompt`
+  - **模型、权限、工具与 Prompt**：`GET/POST /api/models`、`GET /api/models/remote`（拉取上游 `/v1/models`）、`POST /api/models/sync|fetch|store`（远端增量同步/指定端点拉取/启用 `models.json` 持久化，Core 能力经可选接口探测）、`GET/POST /api/permissions`、`GET /api/tools`、`GET/POST /api/prompt`
   - **会话管理**：`GET/POST/DELETE /api/sessions`、`GET /api/sessions/{id}/messages`、`POST /api/sessions/switch`、`POST /api/sessions/rollback`
   - **文件系统视图**：`GET /api/fs/tree`、`GET /api/fs/files`、`GET /api/fs/read`、`GET /api/fs/diff`
   - **RAG 与经验库**：`GET /api/rag/status`、`POST /api/rag/dir`、`GET/POST /api/experiences`、`DELETE /api/experiences/{id}`
