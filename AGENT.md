@@ -37,10 +37,10 @@
 
 | 职责域 | 核心文件 | 关键能力说明 |
 | :--- | :--- | :--- |
-| **主体与推理循环** | `agent.go`, `exec.go`, `request.go`, `message.go`, `prompt.go`, `summarize.go`, `mention.go`, `steps.go` | `Agent` 状态机、OpenAI 兼容流式请求、ReAct 循环（默认 `MaxStep=0` 不限步数 + `AdaptiveSteps` + Doom Loop 三振熔断）、Token 估算与摘要压缩、`@file` 展开、`TaskStep` |
-| **并发控制与事件总线** | `control.go`, `events.go` | 独立锁（`ctrlMu`/`queueMu`）管理运行中止与中途排队（`QueuedInput`），并发安全且带 panic 隔离的 `EventBus`（`Subscribe`） |
+| **主体与推理循环** | `agent.go`, `exec.go`, `request.go`, `message.go`, `prompt.go`, `summarize.go`, `context_pipeline.go`, `mention.go`, `steps.go` | `Agent` 状态机、OpenAI 兼容流式请求（支持 `EnablePromptCache`）、ReAct 循环（默认 `MaxStep=0` 不限步数 + `AdaptiveSteps` + Doom Loop 三振熔断）、大输出落盘 + L1 微压缩 + LLM 摘要、`@file` 展开、`TaskStep` |
+| **并发、模式与任务** | `control.go`, `events.go`, `taskruntime.go`, `mode.go`, `askuser.go`, `hooks.go` | 独立锁排队/插话、带 panic 隔离 `EventBus`、后台进程 `TaskManager`、`Plan/Execute` 状态机、`ask_user_question`、声明式 `hooks.json` 引擎 |
 | **记忆、知识与演进** | `memory.go`, `rag.go`, `experience.go`, `skills.go`, `agentmd.go` | 路径安全会话持久化（`MemoryStore`）、并发安全 `RAGStore`（Embedding/TF-IDF）、跨会话避坑经验（`ExperienceStore`）、渐进式 `SkillRegistry`、分层 `AGENT.md` |
-| **多智能体与编排** | `multiagent.go`, `pipeline.go` | 子智能体派发（`SubAgentTool`，可配 `SubAgentMaxStep`）与有向无环图质检流水线（`RunPipeline`，支持审稿打回自动返工） |
+| **多智能体与编排** | `multiagent.go`, `worktree.go`, `pipeline.go` | 同步/异步子智能体派发（支持 `git worktree` 隔离分支）与有向无环图质检流水线（`RunPipeline`，支持审稿打回自动返工） |
 | **多模型路由与容灾** | `router.go`, `models.go` | 多模型端点映射（`ModelEndpoint`）、健康探测、冷却熔断与自动故障转移（`ModelRouter` / `EnableModelFailover`） |
 | **四级风控与审计** | `policy.go`, `audit.go` | 四级风险判定（`L0_SAFE` ~ `L3_FORBIDDEN`）+ 三种权限模式，密钥自动脱敏与 5MB 轮转 `audit.jsonl` |
 | **稳定性与可观测** | `checkpoint.go`, `dryrun.go`, `toolcache.go`, `tooldiscovery.go`, `metrics.go`, `trace.go`, `mcp.go` | 时间旅行快照/回退/分叉/Diff；预演沙箱（`DryRunManager`，`CommitStaged` 受只读与 L3 保护）；L0 缓存；按需工具发现；指标与轨迹；MCP 客户端（`Agent.Close()` 优雅回收） |
@@ -59,15 +59,15 @@
 
 ### 3.4 `platform/` 跨平台底座
 
-- `os_windows.go`、`os_darwin.go`、`os_linux.go`、`path.go`：封装操作系统命令包装、路径规范化与敏感凭据/工作区边界判断辅助函数。
+- `os_windows.go`、`os_darwin.go`、`os_linux.go`、`path.go`、`sandbox*.go`：封装操作系统命令包装、OS 级命令沙箱（`bwrap`/`sandbox-exec`/工作区约束）、路径规范化与边界判断辅助函数。
 
 ### 3.5 Core 对外回调契约
 
 Core 通过统一事件总线与决策/环境回调将交互权交给上层或桥接层：
-- **统一事件总线（推荐）**：`ag.Subscribe(func(ev Event))` 订阅全部通知事件（`reasoning`、`tool`、`steps`、`run_state`、`queue`、`input_injected`、`failover`、`trace`），内部独立 `recover()` 隔离。
+- **统一事件总线（推荐）**：`ag.Subscribe(func(ev Event))` 订阅全部通知事件（`reasoning`、`tool`、`steps`、`run_state`、`queue`、`input_injected`、`failover`、`trace`、`task`、`plan`、`ask_user`、`subagent`），内部独立 `recover()` 隔离。
 - **传统通知回调（向后兼容）**：`OnReasoningChunk`、`OnStepsUpdate`、`OnRunStateChange`、`OnModelFailover`、`OnTraceEvent`、`OnToolEvent`、`OnInputInjected`、`OnQueueChange`。
-- **阻塞决策 Hook**：`OnToolConfirmWithContext` / `OnToolConfirm`（审批阻塞，支持中断立即唤醒）、`OnStepBudgetReached`（显式步数耗尽时动态续期）。
-- **环境与生命周期**：`ChangeWorkDir`、`UndoLastFileChange`、`Agent.Close()`（优雅回收外部 MCP 子进程）。
+- **阻塞决策 Hook**：`OnToolConfirmWithContext` / `OnToolConfirm`、`OnPlanApprovalWithContext`、`OnAskUserWithContext`、`OnStepBudgetReached`。
+- **环境与生命周期**：`ChangeWorkDir`、`UndoLastFileChange`、`Agent.Close()`（优雅回收外部 MCP 子进程与后台任务）。
 
 ---
 
@@ -100,7 +100,8 @@ Core 通过统一事件总线与决策/环境回调将交互权交给上层或�
   - **文件系统视图**：`GET /api/fs/tree`、`GET /api/fs/files`、`GET /api/fs/read`、`GET /api/fs/diff`
   - **RAG 与经验库**：`GET /api/rag/status`、`POST /api/rag/dir`、`GET/POST /api/experiences`、`DELETE /api/experiences/{id}`
   - **时间旅行与预演沙箱**：`GET/POST /api/checkpoints`、`POST /api/checkpoints/restore|fork`、`GET/POST /api/dryrun`、`POST /api/dryrun/commit|discard`
-  - **宿主能力桥（三端统一）**：`GET /api/native/ping`、`POST /api/native/call`。由 `server.WithHost(h)` 包装 `s.Handler()` 提供，**不在 `server.go` 的路由表里**，不侵入基础协议。Desktop 注入 `cmd/desktop/native_bridge.go` 的 `desktopHost`（Wails 窗控 + 原生目录选择），Web 注入 `server.NoopHost{}`。ping 恒 200 返回 `{"native": bool}`——Web 端也有该端点但为 `false`，前端不再靠 404 猜能力；call 的业务失败返回 `200 + {"ok":false,"error"}`。
+  - **后台任务、模式与提问**：`GET /api/tasks`、`GET/DELETE /api/tasks/{id}`、`GET/POST /api/mode`、`POST /api/plan/approve`、`POST /api/ask_user`
+  - **宿主能力桥（三端统一）**：`GET /api/native/ping`、`POST /api/native/call`。由 `server.WithHost(h)` 包装提供，Desktop 注入 `desktopHost`，Web 注入 `NoopHost{}`（ping 返回 `{"native": false}`）。
 - **SSE 事件桥接机制**：
   - `handleChatStream` 通过 `s.agent.Subscribe(...)` 统一订阅 `EventBus` 事件（并在结束时 `defer unsub()`），同时挂载 `OnToolConfirmWithContext` 使 `Interrupt`/`Steer` 能即时唤醒阻塞中的审批。
   - 推送标准事件：`chunk`、`reasoning`、`tool`、`fs_changed`、`confirm`、`steps`、`injected`、`failover`、`metrics`、`context`、`error`、`done`。
@@ -121,25 +122,25 @@ Core 通过统一事件总线与决策/环境回调将交互权交给上层或�
 | **Web** | `cmd/web/main.go` | `WebOptions()` | `server.Handler()` | 监听 `:PORT`（默认 `8080`），沙箱隔离工作区，适合浏览器远程或团队受控访问 |
 | **Desktop** | `cmd/desktop/main.go` | `DesktopOptions()` | Wails v3 + 本地 `server` | 启动时在 `127.0.0.1:0` 拉起本地 HTTP + SSE 服务，Wails WebView 加载该 URL，兼得本机宿主工具权限与 AXIS 同源 UI |
 
-**三端桥接挂载**：`server.WithHost(h)` 是宿主能力的统一入口——Web 挂 `server.NoopHost{}`（`native=false`，call 返回明确错误而非 404），Desktop 挂 `desktopHost`（Wails 原生能力，窗口创建后以带锁延迟注入宿主引用），CLI 无前端不注入。三端共用同一套 `/api/native/*` 端点语义，前端 `HostBridge` 只按 `native` 字段经 `Platform.cap` 点亮 `data-cap` 槽位，业务代码里没有散落的 `if (desktop)`。
+**三端桥接挂载**：`server.WithHost(h)` 统一宿主能力（Web 挂 `NoopHost{}`，Desktop 挂 `desktopHost`，CLI 不注入）；前端 `HostBridge` 按 `native` 经 `Platform.cap` 点亮 `data-cap` 槽位。
 
-- **CLI 斜杠命令**（详情见 `README.md`）：`/cd`、`/mode`、`/model`、`/health`、`/lessons`、`/checkpoint`、`/checkpoints`、`/restore`、`/fork`、`/cache`、`/dryrun`、`/staged`、`/commit`、`/discard`、`/undo`、`/rewind`、`/diff`、`/steps`、`/audit`、`/tools`、`/stats`、`/rag`、`/new`、`/clear`、`/list`、`/load`、`/delete`、`/help`。
+- **CLI 斜杠命令**（详情见 `README.md`）：`/cd`、`/mode`、`/model`、`/health`、`/lessons`、`/checkpoint`、`/restore`、`/fork`、`/dryrun`、`/commit`、`/discard`、`/undo`、`/diff`、`/steps`、`/audit`、`/tools`、`/stats`、`/rag`、`/new`、`/list`、`/load`、`/help`。
 
 ---
 
 ## 6. 核心数据流与安全风控闭环
 
 ### 6.1 对话与流式执行闭环
-1. 用户在 CLI / Web / Desktop 发起输入（或运行中途通过队列插话）。
-2. Core 获取 `runMu` 进入 `RunStream` / `RunStreamWithAttachments` ReAct 循环：组装系统提示词与分层 `AGENT.md`、注入 RAG/经验上下文、调用 LLM 流式输出。
-3. 若模型发起工具调用，Core 先检查 `ToolDiscovery`、`ToolCache`（L0 命中直接返回）或 `DryRun`（写操作进入暂存），再经 `policy.go` 判定风险后执行并回填工具结果。
-4. 推理片段、工具阶段、任务步骤与指标通过回调实时回传至 CLI 终端或 `server` SSE 流。
+1. 用户发起输入（或运行中途通过队列插话）。
+2. Core 获取 `runMu` 进入 ReAct 循环：组装系统提示与分层 `AGENT.md`、注入 RAG/经验上下文、调用 LLM 流式输出。
+3. 模型发起工具调用时，依次经 `ToolDiscovery`、`ToolCache`（L0 命中返回）、`DryRun`（写操作暂存）与 `policy.go` 风控后执行回填。
+4. 推理片段、工具阶段、任务步骤与指标通过 `EventBus` / 回调实时回传至端侧。
 
 ### 6.2 四级风险审批闭环（`agent/policy.go`）
 `EvaluateToolPolicy(workDir, call, customRisky)` 结合工具名与目标路径/命令作用域输出四级判定：
-- **`L3_FORBIDDEN`**：绝对禁区（如私钥、核心系统凭据路径、高危破坏命令），任何模式均硬拦截。
-- **`L2_CRITICAL`**：极高危操作（如工作区外写入、`delete_file`、敏感 `.env`/密钥读取、`open_target`、写入剪贴板），**即使处于 `auto` 模式也强制逐次审批，且禁止记住（`AllowSessionTrust = false`）**。
-- **`L1_ELEVATED`**：可控高风险（如工作区内文件写改、`run_command` 常规命令、工作区外只读），`readonly` 下拦截，`ask` 下弹窗/终端审批（支持作用域级会话记住），`auto` 下自动放行。
+- **`L3_FORBIDDEN`**：绝对禁区（私钥、核心凭据、高危破坏命令），任何模式均硬拦截。
+- **`L2_CRITICAL`**：极高危操作（工作区外写入、`delete_file`、敏感 `.env`/密钥、`open_target`、写剪贴板），**`auto` 模式下也强制逐次审批且禁止记住（`AllowSessionTrust = false`）**。
+- **`L1_ELEVATED`**：可控高风险（工作区内写改、`run_command`、工作区外只读），`readonly` 拦截，`ask` 审批（支持作用域记住），`auto` 自动放行。
 - **`L0_SAFE`**：工作区内只读操作，自动放行并可命中 `ToolCache`。
 
 ---
@@ -162,10 +163,11 @@ Core 通过统一事件总线与决策/环境回调将交互权交给上层或�
 - **修改同源 UI**：编辑 `ui/assets/index.html`、`ui/assets/style.css`、`ui/assets/app.js`，同时对 Web 与 Desktop 生效。
 
 ### 7.3 配置与常用命令
-- **关键环境变量（`.env`）**：`BASE_URL`、`API_KEY`、`MODEL`、`PORT`（Web 默认 `8080`）、`SYSTEM_PROMPT`、`TOOLS_CONFIG`、`MCP_COMMAND`、`MCP_ARGS`。
-- **分层指令优先级**：全局 `~/.goagent/AGENT.md` → 项目根目录 `<workDir>/AGENT.md`（冲突时项目级优先）。
+- **关键环境变量（`.env`）**：`BASE_URL`、`API_KEY`、`MODEL`、`PORT`（Web 默认 `8080`）、`SYSTEM_PROMPT`、`TOOLS_CONFIG`、`MCP_COMMAND`、`MCP_ARGS`、`EMBEDDING_BASE_URL`、`EMBEDDING_API_KEY`、`EMBEDDING_MODEL`、`RAG_FORCE_TFIDF`、`ENABLE_PROMPT_CACHE`。
+- **分层指令与扩展配置**：全局 `~/.goagent/` → 项目根目录 `<workDir>/`（`AGENT.md`、`.goagent/hooks.json`、`.goagent/mcp.json`）。
 - **常用运行与测试命令**：
-  - 启动 CLI：`go run .`（支持 `-p "..."`、`-mode readonly|ask|auto`、`-model ...`）
+  - 启动 CLI：`go run .`（支持 `-p "..."`、`-mode readonly|ask|auto`、`-model ...`、`-output-format text|json`）
   - 启动 Web：`go run ./cmd/web`
   - 启动 Desktop：`go run ./cmd/desktop`
+  - 评测基准：`go run ./cmd/eval`（支持 `-file cases.jsonl`）
   - 全量测试：`go test ./...`

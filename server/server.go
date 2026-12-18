@@ -4,10 +4,14 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -32,26 +36,35 @@ type confirmEntry struct {
 	ch       chan confirmDecision
 }
 
+type planDecision struct {
+	Approved bool   `json:"approved"`
+	Feedback string `json:"feedback"`
+}
+
 // Server 为 Web 与 Desktop 提供统一的 HTTP REST + 结构化 SSE 接口及共享静态资源。
 type Server struct {
-	agent     *agent2.Agent
-	mode      string
-	workDir   string
-	sandbox   *plugins.FileSandbox
-	confirmMu sync.Mutex
-	confirms  map[string]confirmEntry
-	confirmID atomic.Uint64
+	agent         *agent2.Agent
+	mode          string
+	workDir       string
+	sandbox       *plugins.FileSandbox
+	confirmMu     sync.Mutex
+	confirms      map[string]confirmEntry
+	confirmID     atomic.Uint64
+	planApprovals map[string]chan planDecision
+	askUsers      map[string]chan agent2.AskUserResponse
 }
 
 // New 创建统一服务实例，mode 通常为 "web" 或 "desktop"。
 func New(ag *agent2.Agent, mode string) *Server {
 	wd, _ := os.Getwd()
 	return &Server{
-		agent:    ag,
-		mode:     mode,
-		workDir:  wd,
-		sandbox:  plugins.NewFileSandbox(wd),
-		confirms: make(map[string]confirmEntry),
+		agent:         ag,
+		mode:          mode,
+		workDir:       wd,
+		sandbox:       plugins.NewFileSandbox(wd),
+		confirms:      make(map[string]confirmEntry),
+		planApprovals: make(map[string]chan planDecision),
+		askUsers:      make(map[string]chan agent2.AskUserResponse),
 	}
 }
 
@@ -103,6 +116,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/dryrun", s.handleDryRunSet)
 	mux.HandleFunc("POST /api/dryrun/commit", s.handleDryRunCommit)
 	mux.HandleFunc("POST /api/dryrun/discard", s.handleDryRunDiscard)
+	mux.HandleFunc("GET /api/tasks", s.handleTasksList)
+	mux.HandleFunc("GET /api/tasks/{id}", s.handleTaskStatus)
+	mux.HandleFunc("DELETE /api/tasks/{id}", s.handleTaskKill)
+	mux.HandleFunc("GET /api/mode", s.handleModeGet)
+	mux.HandleFunc("POST /api/mode", s.handleModeSet)
+	mux.HandleFunc("POST /api/plan/approve", s.handlePlanApprove)
+	mux.HandleFunc("POST /api/ask_user", s.handleAskUserSubmit)
 
 	return mux
 }
@@ -334,7 +354,7 @@ func (s *Server) handleNewSession(w http.ResponseWriter, r *http.Request) {
 		title = "新会话"
 	}
 	if err := s.agent.NewSession(title); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
+		writeInternalError(w, "创建会话失败", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{"id": s.agent.CurrentSessionID(), "title": title})
@@ -364,7 +384,7 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.agent.DeleteSession(req.ID); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
+		writeInternalError(w, "删除会话失败", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{"deleted": req.ID})
@@ -385,7 +405,7 @@ func (s *Server) handleRAGSetDir(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 	if err := s.agent.EnableRAGSupport(ctx, req.Dir); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
+		writeInternalError(w, "更新 RAG 知识库目录失败", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, s.agent.RAGStatus())
@@ -404,7 +424,7 @@ func (s *Server) handlePromptSet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.agent.SetSystemPrompt(req.Prompt); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
+		writeInternalError(w, "保存系统提示词失败", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{"prompt": s.agent.SystemPrompt})
@@ -504,6 +524,8 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	prevConfirmWithCtx := s.agent.OnToolConfirmWithContext
+	prevPlanApproval := s.agent.OnPlanApprovalWithContext
+	prevAskUser := s.agent.OnAskUserWithContext
 	unsub := s.agent.Subscribe(func(ev agent2.Event) {
 		switch ev.Type {
 		case agent2.EventTool:
@@ -539,11 +561,21 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 			}
 		case agent2.EventFailover:
 			sendEvent("failover", ev.Data)
+		case agent2.EventRetry:
+			sendEvent("retry", ev.Data)
+		case agent2.EventTask:
+			sendEvent("task", ev.Data)
+		case agent2.EventPlan:
+			sendEvent("plan", ev.Data)
+		case agent2.EventAskUser:
+			sendEvent("ask_user", ev.Data)
 		}
 	})
 	defer func() {
 		unsub()
 		s.agent.OnToolConfirmWithContext = prevConfirmWithCtx
+		s.agent.OnPlanApprovalWithContext = prevPlanApproval
+		s.agent.OnAskUserWithContext = prevAskUser
 		s.agent.ClearQueuedInputs()
 	}()
 
@@ -582,6 +614,69 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	s.agent.OnPlanApprovalWithContext = func(planCtx context.Context, plan string) (bool, string) {
+		pid := fmt.Sprintf("plan_%d", s.confirmID.Add(1))
+		ch := make(chan planDecision, 1)
+		s.confirmMu.Lock()
+		s.planApprovals[pid] = ch
+		s.confirmMu.Unlock()
+
+		sendEvent("plan", map[string]interface{}{
+			"plan_id": pid,
+			"phase":   "approval_required",
+			"plan":    plan,
+		})
+		cleanup := func() {
+			s.confirmMu.Lock()
+			delete(s.planApprovals, pid)
+			s.confirmMu.Unlock()
+		}
+		select {
+		case dec := <-ch:
+			return dec.Approved, dec.Feedback
+		case <-planCtx.Done():
+			cleanup()
+			return false, "运行已中断"
+		case <-r.Context().Done():
+			cleanup()
+			return false, "客户端已取消连接"
+		case <-time.After(2 * time.Minute):
+			cleanup()
+			return false, "规划审批超时"
+		}
+	}
+
+	s.agent.OnAskUserWithContext = func(askCtx context.Context, askReq agent2.AskUserRequest) (agent2.AskUserResponse, error) {
+		aid := fmt.Sprintf("ask_%d", s.confirmID.Add(1))
+		ch := make(chan agent2.AskUserResponse, 1)
+		s.confirmMu.Lock()
+		s.askUsers[aid] = ch
+		s.confirmMu.Unlock()
+
+		sendEvent("ask_user", map[string]interface{}{
+			"ask_id":    aid,
+			"questions": askReq.Questions,
+		})
+		cleanup := func() {
+			s.confirmMu.Lock()
+			delete(s.askUsers, aid)
+			s.confirmMu.Unlock()
+		}
+		select {
+		case resp := <-ch:
+			return resp, nil
+		case <-askCtx.Done():
+			cleanup()
+			return agent2.AskUserResponse{}, askCtx.Err()
+		case <-r.Context().Done():
+			cleanup()
+			return agent2.AskUserResponse{}, r.Context().Err()
+		case <-time.After(2 * time.Minute):
+			cleanup()
+			return agent2.AskUserResponse{}, fmt.Errorf("等待用户回答超时")
+		}
+	}
+
 	ctx, cancel := context.WithTimeout(r.Context(), 180*time.Second)
 	defer cancel()
 
@@ -589,7 +684,8 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		sendEvent("chunk", map[string]string{"text": chunk})
 	})
 	if err != nil {
-		sendEvent("error", map[string]string{"error": err.Error()})
+		slog.Error("对话流式执行失败", "err", err)
+		sendEvent("error", map[string]string{"error": sanitizeClientError(err)})
 	}
 	sendEvent("metrics", s.agent.GetMetrics())
 	sendEvent("context", map[string]int{
@@ -620,13 +716,13 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	for _, fh := range files {
 		f, err := fh.Open()
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
+			writeInternalError(w, "打开上传文件失败", err)
 			return
 		}
 		data, err := io.ReadAll(f)
 		_ = f.Close()
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
+			writeInternalError(w, "读取上传文件失败", err)
 			return
 		}
 		mimeType := mime.TypeByExtension(filepath.Ext(fh.Filename))
@@ -792,7 +888,7 @@ func (s *Server) handleDryRunSet(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDryRunCommit(w http.ResponseWriter, r *http.Request) {
 	results, err := s.agent.CommitStaged(r.Context())
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeInternalError(w, "提交预演变更失败", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{"results": results})
@@ -801,4 +897,144 @@ func (s *Server) handleDryRunCommit(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDryRunDiscard(w http.ResponseWriter, r *http.Request) {
 	n := s.agent.DiscardStaged()
 	writeJSON(w, http.StatusOK, map[string]int{"discarded": n})
+}
+
+func (s *Server) handleTasksList(w http.ResponseWriter, r *http.Request) {
+	if s.agent.Tasks == nil {
+		writeJSON(w, http.StatusOK, map[string]interface{}{"tasks": []agent2.TaskInfo{}})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"tasks": s.agent.Tasks.List()})
+}
+
+func (s *Server) handleTaskStatus(w http.ResponseWriter, r *http.Request) {
+	if s.agent.Tasks == nil {
+		writeJSON(w, http.StatusNotFound, map[string]interface{}{"error": "任务管理器未启用"})
+		return
+	}
+	id := r.PathValue("id")
+	info, logText, err := s.agent.Tasks.Status(id, 8192)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"task": info, "log": logText})
+}
+
+func (s *Server) handleTaskKill(w http.ResponseWriter, r *http.Request) {
+	if s.agent.Tasks == nil {
+		writeJSON(w, http.StatusNotFound, map[string]interface{}{"error": "任务管理器未启用"})
+		return
+	}
+	id := r.PathValue("id")
+	if err := s.agent.Tasks.Kill(id); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"killed": id})
+}
+
+func (s *Server) handleModeGet(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"mode":      s.agent.GetRunMode(),
+		"last_plan": s.agent.LastPlan,
+	})
+}
+
+func (s *Server) handleModeSet(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Mode string `json:"mode"`
+	}
+	if err := readJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	if err := s.agent.SetRunMode(req.Mode); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"mode": s.agent.GetRunMode()})
+}
+
+func (s *Server) handlePlanApprove(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		PlanID   string `json:"plan_id"`
+		Approved bool   `json:"approved"`
+		Feedback string `json:"feedback"`
+	}
+	if err := readJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	s.confirmMu.Lock()
+	ch, ok := s.planApprovals[req.PlanID]
+	if ok {
+		delete(s.planApprovals, req.PlanID)
+	}
+	s.confirmMu.Unlock()
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]interface{}{"error": "规划审批请求已过期或不存在"})
+		return
+	}
+	ch <- planDecision{Approved: req.Approved, Feedback: req.Feedback}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleAskUserSubmit(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		AskID   string            `json:"ask_id"`
+		Answers map[string]string `json:"answers"`
+	}
+	if err := readJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	s.confirmMu.Lock()
+	ch, ok := s.askUsers[req.AskID]
+	if ok {
+		delete(s.askUsers, req.AskID)
+	}
+	s.confirmMu.Unlock()
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]interface{}{"error": "提问请求已过期或不存在"})
+		return
+	}
+	ch <- agent2.AskUserResponse{Answers: req.Answers}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// sanitizeClientError 兜底过滤内部网络/URL/运行时错误细节，避免直接暴露给前端用户。
+func sanitizeClientError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.Canceled) {
+		return "请求已取消"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "请求处理超时，请稍后重试"
+	}
+	var urlErr *url.Error
+	var netOpErr *net.OpError
+	if errors.As(err, &urlErr) || errors.As(err, &netOpErr) {
+		return "模型服务连接异常，请稍后重试"
+	}
+	msg := strings.TrimSpace(err.Error())
+	low := strings.ToLower(msg)
+	for _, kw := range []string{
+		"http://", "https://", "post \"", "get \"",
+		"dial tcp", "lookup ", "x509:", "tls:",
+		"connection refused", "connection reset", "eof",
+		"runtime error:", "goroutine ",
+	} {
+		if strings.Contains(low, kw) {
+			return "模型服务连接异常，请稍后重试"
+		}
+	}
+	return msg
+}
+
+func writeInternalError(w http.ResponseWriter, op string, err error) {
+	slog.Error(op, "err", err)
+	writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"error": "服务器内部错误，请稍后重试"})
 }

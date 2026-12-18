@@ -91,10 +91,34 @@ func EvaluateToolPolicy(workDir string, call ToolCall, customRisky map[string]bo
 			Reason: "删除文件属于不可逆操作，需强制逐次审批",
 		}
 
-	case "run_command":
+	case "run_command", "run_background_task":
 		cmd := strings.TrimSpace(strArg(args, "command"))
 		cmdArgs := strings.TrimSpace(strArg(args, "args"))
-		return evaluateCommandPolicy(cmd, cmdArgs)
+		dec := evaluateCommandPolicy(cmd, cmdArgs)
+		if bypass, ok := args["bypass_sandbox"].(bool); ok && bypass && dec.Tier != RiskL3Forbidden {
+			if dec.Tier == RiskL0Safe {
+				dec.Tier = RiskL1Elevated
+				dec.AllowSessionTrust = true
+				dec.ScopeKey = name + ":bypass_sandbox"
+			}
+			dec.Reason += "（申请绕过沙箱执行）"
+		}
+		return dec
+
+	case "manage_task":
+		act := strings.ToLower(strings.TrimSpace(strArg(args, "action")))
+		if act == "list" || act == "status" || act == "" {
+			return PolicyDecision{Tier: RiskL0Safe, Reason: "查询后台任务状态与日志"}
+		}
+		return PolicyDecision{
+			Tier:              RiskL1Elevated,
+			Reason:            "向后台任务发送输入或终止任务",
+			AllowSessionTrust: true,
+			ScopeKey:          "manage_task:" + act,
+		}
+
+	case "exit_plan_mode", "ask_user_question":
+		return PolicyDecision{Tier: RiskL0Safe, Reason: "交互式规划审批或结构化澄清"}
 
 	case "open_target":
 		return PolicyDecision{

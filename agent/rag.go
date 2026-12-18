@@ -47,15 +47,29 @@ type OpenAIEmbeddingService struct {
 	Client  *http.Client
 }
 
-// NewOpenAIEmbeddingService 从环境变量构造，模型名走 EMBEDDING_MODEL，默认 text-embedding-3-small
+// NewOpenAIEmbeddingService 从环境变量构造 Embedding 服务。
+// 支持 EMBEDDING_BASE_URL、EMBEDDING_API_KEY 与 EMBEDDING_MODEL（默认 text-embedding-3-small）；
+// 当指定 EMBEDDING_BASE_URL 时，仅使用 EMBEDDING_API_KEY，不回退主模型 apiKey 以避免凭据泄露。
 func NewOpenAIEmbeddingService(baseURL, apiKey string) *OpenAIEmbeddingService {
-	model := os.Getenv("EMBEDDING_MODEL")
+	embBaseURL := strings.TrimSpace(os.Getenv("EMBEDDING_BASE_URL"))
+	embAPIKey := strings.TrimSpace(os.Getenv("EMBEDDING_API_KEY"))
+	model := strings.TrimSpace(os.Getenv("EMBEDDING_MODEL"))
 	if model == "" {
 		model = "text-embedding-3-small"
 	}
+
+	resolvedBaseURL := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	resolvedAPIKey := apiKey
+	if embBaseURL != "" {
+		resolvedBaseURL = strings.TrimRight(embBaseURL, "/")
+		resolvedAPIKey = embAPIKey
+	} else if embAPIKey != "" {
+		resolvedAPIKey = embAPIKey
+	}
+
 	return &OpenAIEmbeddingService{
-		BaseURL: strings.TrimRight(baseURL, "/"),
-		APIKey:  apiKey,
+		BaseURL: resolvedBaseURL,
+		APIKey:  resolvedAPIKey,
 		Model:   model,
 		Client:  &http.Client{Timeout: 30 * time.Second},
 	}

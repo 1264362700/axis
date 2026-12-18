@@ -88,8 +88,30 @@ type Agent struct {
 	// ToolDiscovery 动态工具发现控制器（超出阈值时仅挂载核心工具，通过 search_tools 按需解锁）。
 	ToolDiscovery *ToolDiscovery `json:"-"`
 
+	// ScratchDir 大工具输出落盘目录（为空时回退 ~/.goagent/scratch）。
+	ScratchDir string `json:"-"`
+	// EnablePromptCache 是否在请求静态 system 消息上附加 cache_control 断点。
+	EnablePromptCache bool `json:"enable_prompt_cache,omitempty"`
+
 	// Events 统一事件总线（广播推理、工具、状态、队列、容灾与轨迹事件，保留各 On* 回调兼容）。
 	Events *EventBus `json:"-"`
+
+	// Tasks 后台命令与守护进程管理器。
+	Tasks *TaskManager `json:"-"`
+
+	// Hooks 声明式生命周期钩子引擎（仅宿主 Profile 启用）。
+	Hooks *HookEngine `json:"-"`
+
+	// 异步子智能体结果缓存。
+	subAgentsMu sync.RWMutex
+	subAgents   map[string]SubAgentRunResult
+
+	// 运行模式（execute / plan）与规划审批回调。
+	runModeMu                 sync.RWMutex
+	runMode                   string
+	LastPlan                  string                                                      `json:"last_plan,omitempty"`
+	OnPlanApprovalWithContext PlanApprovalFunc                                            `json:"-"`
+	OnAskUserWithContext      func(ctx context.Context, req AskUserRequest) (AskUserResponse, error) `json:"-"`
 
 	// mcpMu / mcpClients 记录已启动的 MCP 客户端，供 Agent.Close() 优雅回收子进程。
 	mcpMu      sync.Mutex
@@ -479,6 +501,14 @@ func (a *Agent) prepareRunContext(ctx context.Context, input string) {
 	if a.EnableRAG && a.AutoInjectRAG {
 		a.RetrieveAndInject(ctx, input)
 	}
+	if a.Hooks != nil {
+		if res, err := a.Hooks.Run(ctx, HookSessionStart, "session", ""); err == nil && strings.TrimSpace(res.Output) != "" {
+			a.Messages = append(a.Messages, Message{
+				Role:    "system",
+				Message: "[SessionStart Hook]\n" + res.Output,
+			})
+		}
+	}
 }
 
 func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Attachment, onChunk func(string)) (finalOut string, finalErr error) {
@@ -762,7 +792,7 @@ func (a *Agent) runLoopCore(ctx context.Context, input string, attachments []Att
 		for idx, tc := range reply.ToolCalls {
 			toolNames[idx] = tc.Function.Name
 		}
-		log.Warn("大模型决定调用工具", "step", i+1, "count", len(reply.ToolCalls))
+		log.Info("大模型决定调用工具", "step", i+1, "count", len(reply.ToolCalls))
 		a.setRunPhase(RunPhaseTooling, i+1, maxSteps, toolNames)
 		toolCtx, finishToolStep := a.beginStep(runCtx)
 		toolResults := a.executeTools(toolCtx, reply.ToolCalls)
@@ -1037,7 +1067,7 @@ func NewAgent() *Agent {
 	if tokenBudget < 0 {
 		tokenBudget = 0
 	}
-	return &Agent{
+	ag := &Agent{
 		SystemPrompt:       systemPrompt,
 		Model:              model,
 		AvailableModels:    models,
@@ -1052,11 +1082,13 @@ func NewAgent() *Agent {
 		MaxContextTokens:   24000,
 		WorkDir:            cwd,
 		EnableFileMentions: true,
+		EnablePromptCache:  os.Getenv("ENABLE_PROMPT_CACHE") == "1",
 		TokenBudget:        tokenBudget,
 		ToolTimeout:        60 * time.Second,
 		MaxRunDuration:     maxRunDuration,
 		ToolMaxRetries:     1,
 		PermissionMode:     PermissionAsk,
+		runMode:            ModeExecute,
 		sessionAllowed:     make(map[string]bool),
 		Messages: []Message{
 			{
@@ -1075,6 +1107,8 @@ func NewAgent() *Agent {
 		DryRun:       NewDryRunManager(),
 		Events:       NewEventBus(),
 	}
+	ag.Tasks = ag.initTaskManager()
+	return ag
 }
 
 // SetPermissionMode 切换权限模式（readonly / ask / auto）。

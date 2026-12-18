@@ -16,7 +16,12 @@ const (
 	EventQueue         EventType = "queue"
 	EventInputInjected EventType = "input_injected"
 	EventFailover      EventType = "failover"
+	EventRetry         EventType = "retry"
 	EventTrace         EventType = "trace"
+	EventTask          EventType = "task"
+	EventPlan          EventType = "plan"
+	EventAskUser       EventType = "ask_user"
+	EventSubAgent      EventType = "subagent"
 )
 
 // ToolEventData 携带工具执行阶段事件的负载。
@@ -24,6 +29,16 @@ type ToolEventData struct {
 	Call   ToolCall `json:"call"`
 	Phase  string   `json:"phase"`
 	Detail string   `json:"detail"`
+}
+
+// RetryEventData 携带同模型请求重试事件的负载。
+type RetryEventData struct {
+	Model       string `json:"model"`
+	Attempt     int    `json:"attempt"`      // 第几次重试，从 1 开始
+	MaxAttempts int    `json:"max_attempts"` // 最多重试几次
+	DelayMs     int64  `json:"delay_ms"`     // 本次重试前的退避等待（毫秒）
+	ElapsedMs   int64  `json:"elapsed_ms"`   // 刚失败那一次请求的耗时（毫秒）
+	Reason      string `json:"reason"`       // 脱敏截断后的失败原因
 }
 
 // Event 为 Core 统一事件总线的标准信封。
