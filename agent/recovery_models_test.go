@@ -3,14 +3,15 @@ package agent
 import (
 	"agent/tool"
 	"context"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 )
 
 type panicTool struct {
@@ -115,28 +116,40 @@ func TestToolPanicCannotBeFixedModelExplainsHonestly(t *testing.T) {
 	}
 }
 
-func TestParseAvailableModelsKeepsOnlyFreeByDefault(t *testing.T) {
+func TestParseAvailableModelsKeepsAllConfiguredModels(t *testing.T) {
 	selected, models := parseAvailableModels(
 		"gpt-4o",
 		"gpt-4o,deepseek/deepseek-r1:free,claude-3-5-sonnet-latest,qwen/qwen3-coder:FREE",
 	)
-	if selected != "deepseek/deepseek-r1:free" {
-		t.Fatalf("expected first free model selected, got %q", selected)
+	if selected != "gpt-4o" {
+		t.Fatalf("expected primary model selected, got %q", selected)
 	}
-	if len(models) != 2 || models[0] != "deepseek/deepseek-r1:free" || models[1] != "qwen/qwen3-coder:FREE" {
-		t.Fatalf("expected only free models, got %v", models)
+	want := []string{"gpt-4o", "deepseek/deepseek-r1:free", "claude-3-5-sonnet-latest", "qwen/qwen3-coder:FREE"}
+	if len(models) != len(want) {
+		t.Fatalf("expected %d models, got %v", len(want), models)
+	}
+	for i, w := range want {
+		if models[i] != w {
+			t.Fatalf("models[%d] = %q, want %q", i, models[i], w)
+		}
 	}
 
-	// 若 primary 本身就是 free，则优先选中 primary
-	selected2, models2 := parseAvailableModels("google/gemini-2.0-flash-exp:free", "deepseek/deepseek-r1:free,gpt-4o")
-	if selected2 != "google/gemini-2.0-flash-exp:free" || len(models2) != 2 {
-		t.Fatalf("unexpected primary free selection: selected=%q models=%v", selected2, models2)
+	// primary 为空时，选中 MODELS 列表第一个模型
+	selected2, models2 := parseAvailableModels("", "deepseek-chat, gpt-4o, deepseek-chat")
+	if selected2 != "deepseek-chat" || len(models2) != 2 || models2[0] != "deepseek-chat" || models2[1] != "gpt-4o" {
+		t.Fatalf("unexpected selection without primary: selected=%q models=%v", selected2, models2)
 	}
 
-	// 若配置中完全没有 free 模型，但指定了 primary，则保留 primary 作为兜底（不注入付费预设）
+	// 仅指定 primary 时保留 primary
 	selected3, models3 := parseAvailableModels("my-local-model", "")
 	if selected3 != "my-local-model" || len(models3) != 1 || models3[0] != "my-local-model" {
-		t.Fatalf("unexpected fallback when no free model present: selected=%q models=%v", selected3, models3)
+		t.Fatalf("unexpected single primary result: selected=%q models=%v", selected3, models3)
+	}
+
+	// 全空返回空
+	selected4, models4 := parseAvailableModels("", "")
+	if selected4 != "" || len(models4) != 0 {
+		t.Fatalf("expected empty result, got selected=%q models=%v", selected4, models4)
 	}
 }
 
@@ -219,140 +232,182 @@ func TestAddModelCustomURLAndSwitchBack(t *testing.T) {
 	}
 }
 
-// newFetchTestAgent 构造指向 mock 上游的 Agent，避免依赖真实环境变量。
-func newFetchTestAgent(baseURL, apiKey string) *Agent {
-	a := NewAgent()
-	a.BaseUrl, a.defaultBaseURL = baseURL, baseURL
-	a.ApiKey, a.defaultAPIKey = apiKey, apiKey
-	return a
-}
-
-func TestFetchRemoteModelsStandardEnvelope(t *testing.T) {
-	var gotPath, gotAuth, gotAccept string
+func TestFetchAndSyncRemoteModels(t *testing.T) {
+	var hitPath string
+	var gotAuth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath, gotAuth, gotAccept = r.URL.Path, r.Header.Get("Authorization"), r.Header.Get("Accept")
-		_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"model-a","owned_by":"vendor-a"},{"id":"model-b","name":"Model B"},{"id":"model-a"},{"id":"  "}]}`)
+		hitPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		if r.Header.Get("X-Fail") == "1" {
+			http.Error(w, "upstream down", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"gpt-4o"},{"id":"claude-3-7-sonnet"},{"id":"gpt-4o"}],"models":[{"name":"ollama-llama3"}]}`))
 	}))
 	defer srv.Close()
 
-	a := newFetchTestAgent(srv.URL, "sk-secret-key")
-	models, err := a.FetchRemoteModels(context.Background())
+	a := newTestAgent(t)
+	a.Model = "local-model"
+	a.AvailableModels = []string{"local-model"}
+
+	// 空 BASE_URL 报错
+	a.BaseUrl = ""
+	a.defaultBaseURL = ""
+	if _, err := a.FetchRemoteModels(context.Background()); err == nil {
+		t.Fatal("expected error when BASE_URL is empty")
+	}
+
+	// BaseUrl 含 /v1 时不重复拼接 /v1/v1
+	a.BaseUrl = srv.URL + "/v1"
+	a.defaultBaseURL = srv.URL + "/v1"
+	a.ApiKey = "sk-remote-test"
+	a.defaultAPIKey = "sk-remote-test"
+
+	fetched, err := a.FetchRemoteModels(context.Background())
 	if err != nil {
 		t.Fatalf("FetchRemoteModels failed: %v", err)
 	}
-	if gotPath != "/v1/models" || gotAuth != "Bearer sk-secret-key" || gotAccept != "application/json" {
-		t.Fatalf("unexpected request: path=%s auth=%s accept=%s", gotPath, gotAuth, gotAccept)
+	if hitPath != "/v1/models" {
+		t.Fatalf("expected /v1/models, got %q", hitPath)
 	}
-	if len(models) != 2 || models[0].ID != "model-a" || models[1].ID != "model-b" {
-		t.Fatalf("expected deduped ids [model-a model-b], got %+v", models)
+	if gotAuth != "Bearer sk-remote-test" {
+		t.Fatalf("expected Bearer auth header, got %q", gotAuth)
 	}
-	if models[0].OwnedBy != "vendor-a" || models[1].Name != "Model B" {
-		t.Fatalf("missing metadata: %+v", models)
+	if len(fetched) != 3 || fetched[0] != "claude-3-7-sonnet" || fetched[1] != "gpt-4o" || fetched[2] != "ollama-llama3" {
+		t.Fatalf("unexpected fetched models: %v", fetched)
 	}
-}
 
-// BASE_URL 已包含 /v1 时不得重复拼接 /v1/v1/models。
-func TestFetchRemoteModelsBaseURLWithV1(t *testing.T) {
-	var gotPath string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath = r.URL.Path
-		_, _ = io.WriteString(w, `{"data":[{"id":"m1"}]}`)
+	// SyncRemoteModels 增量合并并保留原有模型
+	merged, err := a.SyncRemoteModels(context.Background())
+	if err != nil {
+		t.Fatalf("SyncRemoteModels failed: %v", err)
+	}
+	if len(merged) != 4 || merged[0] != "local-model" {
+		t.Fatalf("unexpected merged models: %v", merged)
+	}
+
+	// 上游 500 返回错误（含 API Key 脱敏与多字节 UTF-8 截断校验）
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "upstream error: invalid key sk-remote-test "+strings.Repeat("错", 220), http.StatusInternalServerError)
 	}))
-	defer srv.Close()
-
-	a := newFetchTestAgent(srv.URL+"/v1", "")
-	if _, err := a.FetchRemoteModels(context.Background()); err != nil {
-		t.Fatalf("FetchRemoteModels failed: %v", err)
+	defer errSrv.Close()
+	a.BaseUrl = errSrv.URL
+	a.defaultBaseURL = errSrv.URL
+	_, err = a.FetchRemoteModels(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "500") {
+		t.Fatalf("expected HTTP 500 error, got %v", err)
 	}
-	if gotPath != "/v1/models" {
-		t.Fatalf("expected /v1/models, got %s", gotPath)
+	if strings.Contains(err.Error(), "sk-remote-test") {
+		t.Fatalf("expected API key to be redacted from error, got %v", err)
 	}
-}
-
-func TestFetchRemoteModelsCompatShapes(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		body string
-		want string
-	}{
-		{"models field", `{"models":[{"id":"x"}]}`, "x"},
-		{"top level array", `[{"id":"y"}]`, "y"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				_, _ = io.WriteString(w, tc.body)
-			}))
-			defer srv.Close()
-			a := newFetchTestAgent(srv.URL, "")
-			models, err := a.FetchRemoteModels(context.Background())
-			if err != nil || len(models) != 1 || models[0].ID != tc.want {
-				t.Fatalf("unexpected result: %+v err=%v", models, err)
-			}
-		})
+	if !strings.Contains(err.Error(), "***MASKED***") {
+		t.Fatalf("expected masked placeholder in error, got %v", err)
+	}
+	if !utf8.ValidString(err.Error()) {
+		t.Fatalf("expected valid UTF-8 in truncated error, got %q", err.Error())
 	}
 }
 
-func TestFetchRemoteModelsErrorRedaction(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = io.WriteString(w, `{"error":"invalid key sk-secret-key"}`)
-	}))
-	defer srv.Close()
+func TestModelStorePersistence(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), "models.json")
 
-	a := newFetchTestAgent(srv.URL, "sk-secret-key")
-	_, err := a.FetchRemoteModels(context.Background())
-	if err == nil {
-		t.Fatal("expected error for 401")
-	}
-	var apiErr *apiError
-	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected apiError 401, got %v", err)
-	}
-	if strings.Contains(err.Error(), "sk-secret-key") || strings.Contains(apiErr.RawMsg, "sk-secret-key") {
-		t.Fatalf("api key leaked: err=%s raw=%s", err.Error(), apiErr.RawMsg)
-	}
-	if !strings.Contains(apiErr.RawMsg, "***MASKED***") {
-		t.Fatalf("expected masked marker, got %s", apiErr.RawMsg)
-	}
-}
-
-func TestFetchRemoteModelsBadResponses(t *testing.T) {
-	for _, body := range []string{"", "not-json"} {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = io.WriteString(w, body)
-		}))
-		a := newFetchTestAgent(srv.URL, "")
-		if _, err := a.FetchRemoteModels(context.Background()); err == nil {
-			t.Fatalf("expected error for body %q", body)
+	remoteSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			http.NotFound(w, r)
+			return
 		}
-		srv.Close()
-	}
-	a := NewAgent()
-	a.BaseUrl, a.defaultBaseURL = "", ""
-	if _, err := a.FetchRemoteModels(context.Background()); err == nil || !strings.Contains(err.Error(), "BASE_URL") {
-		t.Fatalf("expected BASE_URL error, got %v", err)
-	}
-}
-
-func TestFetchRemoteModelsCap(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var sb strings.Builder
-		sb.WriteString(`{"data":[`)
-		for i := 0; i < maxRemoteModels+50; i++ {
-			if i > 0 {
-				sb.WriteString(",")
-			}
-			sb.WriteString(`{"id":"m`)
-			sb.WriteString(strconv.Itoa(i))
-			sb.WriteString(`"}`)
-		}
-		sb.WriteString(`]}`)
-		_, _ = io.WriteString(w, sb.String())
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"remote-model-1"},{"id":"remote-model-2"}]}`))
 	}))
-	defer srv.Close()
-	a := newFetchTestAgent(srv.URL, "")
-	models, err := a.FetchRemoteModels(context.Background())
-	if err != nil || len(models) != maxRemoteModels {
-		t.Fatalf("expected cap %d, got len=%d err=%v", maxRemoteModels, len(models), err)
+	defer remoteSrv.Close()
+
+	a := newTestAgent(t)
+	a.Model = "base-model"
+	a.AvailableModels = []string{"base-model"}
+	a.BaseUrl = remoteSrv.URL
+	a.defaultBaseURL = remoteSrv.URL
+	a.ApiKey = "sk-base"
+	a.defaultAPIKey = "sk-base"
+
+	// 初始文件不存在时不报错
+	if err := a.EnableModelStore(storePath); err != nil {
+		t.Fatalf("EnableModelStore on missing file failed: %v", err)
+	}
+
+	// 1. AddModel 自动落盘
+	if err := a.AddModel(ModelEndpoint{
+		Model:   "custom-deepseek",
+		BaseURL: "https://custom.example.com/v1",
+		APIKey:  "sk-custom-secret",
+	}); err != nil {
+		t.Fatalf("AddModel failed: %v", err)
+	}
+
+	// 同名更新且 HasAPIKey=true, APIKey="" 时应保留原有 APIKey
+	if err := a.AddModel(ModelEndpoint{
+		Model:     "custom-deepseek",
+		BaseURL:   "https://custom2.example.com/v1",
+		HasAPIKey: true,
+	}); err != nil {
+		t.Fatalf("AddModel update failed: %v", err)
+	}
+
+	// 2. SyncRemoteModels 自动合并并落盘
+	if _, err := a.SyncRemoteModels(context.Background()); err != nil {
+		t.Fatalf("SyncRemoteModels failed: %v", err)
+	}
+
+	// 3. SetModel / RemoveModel 自动落盘
+	if err := a.SetModel("custom-deepseek"); err != nil {
+		t.Fatalf("SetModel failed: %v", err)
+	}
+	if !a.RemoveModel("remote-model-2") {
+		t.Fatalf("expected RemoveModel to succeed")
+	}
+
+	// 验证磁盘文件存在
+	raw, err := os.ReadFile(storePath)
+	if err != nil {
+		t.Fatalf("expected persisted file to exist: %v", err)
+	}
+	if !strings.Contains(string(raw), `"custom-deepseek"`) || strings.Contains(string(raw), `"remote-model-2"`) {
+		t.Fatalf("unexpected persisted file content: %s", raw)
+	}
+
+	// 4. FetchRemoteModelsFrom 支持对任意自定义端点拉取
+	customList, err := a.FetchRemoteModelsFrom(context.Background(), remoteSrv.URL, "sk-other")
+	if err != nil || len(customList) != 2 {
+		t.Fatalf("FetchRemoteModelsFrom failed: list=%v err=%v", customList, err)
+	}
+
+	// 5. 新建 Agent 启用同一 storePath，验证完整恢复
+	a2 := newTestAgent(t)
+	a2.Model = "env-new-model"
+	a2.AvailableModels = []string{"env-new-model"}
+	a2.BaseUrl = "https://env-default.example.com"
+	a2.defaultBaseURL = "https://env-default.example.com"
+	a2.ApiKey = "sk-env"
+	a2.defaultAPIKey = "sk-env"
+
+	if err := a2.EnableModelStore(storePath); err != nil {
+		t.Fatalf("second EnableModelStore failed: %v", err)
+	}
+	if a2.Model != "custom-deepseek" {
+		t.Fatalf("expected restored current model custom-deepseek, got %q", a2.Model)
+	}
+	if a2.BaseUrl != "https://custom2.example.com/v1" || a2.ApiKey != "sk-custom-secret" {
+		t.Fatalf("expected restored custom endpoint & preserved api key, got url=%q key=%q", a2.BaseUrl, a2.ApiKey)
+	}
+	// 既保留持久化模型，也合并进环境变量新模型
+	models2 := a2.GetModels()
+	joined := strings.Join(models2, ",")
+	for _, want := range []string{"base-model", "custom-deepseek", "remote-model-1", "env-new-model"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected %q in restored models %v", want, models2)
+		}
+	}
+	if strings.Contains(joined, "remote-model-2") {
+		t.Fatalf("removed model remote-model-2 should not reappear: %v", models2)
 	}
 }

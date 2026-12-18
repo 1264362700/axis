@@ -535,31 +535,20 @@ func (a *Agent) EnableExperiences(globalPath, workspaceDir string) int {
 	return len(store.List(""))
 }
 
-// InjectExperiences 检索与当前输入相关的历史经验并注入上下文（替换旧经验块避免重复累积）。
+// InjectExperiences 检索与当前输入相关的历史经验并注入上下文。
+// 为保持历史消息前缀稳定以命中 Prompt Cache，仅在尾部（最后一条非 system 消息之后）替换或追加经验消息。
 func (a *Agent) InjectExperiences(query string) {
 	if a == nil || !a.EnableExperience || a.ExperienceStore == nil {
 		return
 	}
-	cleaned := make([]Message, 0, len(a.Messages))
-	for _, m := range a.Messages {
-		if m.Role == "system" && strings.Contains(m.Message, experienceMarker) {
-			continue
-		}
-		cleaned = append(cleaned, m)
-	}
-	a.Messages = cleaned
-
 	block := a.ExperienceStore.FormatPromptBlock(query, 5, defaultExperiencePromptCap)
 	if block == "" {
+		a.Messages = upsertTailSystemMessage(a.Messages, experienceMarker, nil)
 		return
 	}
 	expMsg := Message{
 		Role:    "system",
 		Message: block,
 	}
-	if len(a.Messages) > 0 {
-		a.Messages = append(a.Messages[:1], append([]Message{expMsg}, a.Messages[1:]...)...)
-	} else {
-		a.Messages = []Message{expMsg}
-	}
+	a.Messages = upsertTailSystemMessage(a.Messages, experienceMarker, &expMsg)
 }

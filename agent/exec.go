@@ -31,6 +31,9 @@ var defaultRiskyTools = map[string]bool{
 	"run_command": true,
 	"write_file":  true,
 	"edit_file":   true,
+	"multi_edit":  true,
+	"move_file":   true,
+	"copy_file":   true,
 	"delete_file": true,
 	"mkdir":       true,
 	"open_target": true,
@@ -176,19 +179,25 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 			}
 		}
 
+		// 串行化审批弹窗并重检白名单：在 fast 模式下，并发的多个 L1 工具只需首条弹框批准即可全部放行；
+		// 审批完成后立即解锁 confirmMu，不阻塞后续并发工具执行。
+		a.confirmMu.Lock()
+		mode = a.GetPermissionMode()
 		needConfirm := false
 		if dec.Tier == RiskL2Critical {
-			// L2 极高危操作：无论 Auto 还是 Ask 模式、无论是否加入过白名单，都必须强制逐次人工确认
+			// L2 极高危操作：无论 Auto/Fast/Ask 模式、无论是否加入过白名单，都必须强制逐次人工确认
 			needConfirm = true
 		} else if mode != PermissionAuto {
-			// L1 可控风险：非 Auto 模式下，未命中工具名或作用域白名单时需人工确认
-			if !a.isSessionAllowed(name) && (dec.ScopeKey == "" || !a.isSessionAllowed(dec.ScopeKey)) {
+			if !(mode == PermissionFast && a.IsFastL1Granted()) &&
+				!a.isSessionAllowed(name) &&
+				(dec.ScopeKey == "" || !a.isSessionAllowed(dec.ScopeKey)) {
 				needConfirm = true
 			}
 		}
 
 		if needConfirm {
 			if a.OnToolConfirmWithContext == nil && a.OnToolConfirm == nil {
+				a.confirmMu.Unlock()
 				if dec.Tier == RiskL2Critical {
 					a.Metrics.RecordTool(name, 0, fmt.Errorf("未配置审批钩子，拒绝 L2 极高危操作"))
 					a.RecordAudit(name, dec.Tier, "denied", "无审批钩子默认拒绝 L2 操作", args)
@@ -211,6 +220,11 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 					approved, reason = a.OnToolConfirm(c)
 				}
 				a.setRunPhase(RunPhaseTooling, 0, 0, []string{name})
+				if approved && mode == PermissionFast && dec.Tier == RiskL1Elevated {
+					a.GrantFastL1ForSession()
+				}
+				a.confirmMu.Unlock()
+
 				if ctx.Err() != nil {
 					a.RecordAudit(name, dec.Tier, "denied", "等待审批期间运行已中断", args)
 					a.RecordTrace(TraceEvent{Type: "approval_resolved", Tool: name, Status: "interrupted"})
@@ -235,6 +249,8 @@ func (a *Agent) executeOne(ctx context.Context, _ int, c ToolCall) Message {
 				}
 				a.RecordTrace(TraceEvent{Type: "approval_resolved", Tool: name, Status: "approved"})
 			}
+		} else {
+			a.confirmMu.Unlock()
 		}
 		a.RecordAudit(name, dec.Tier, "allowed", dec.Reason, args)
 	}

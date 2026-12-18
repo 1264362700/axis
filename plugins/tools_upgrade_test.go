@@ -63,14 +63,3 @@ func TestEditFileAtomicMultiEditAndUndo(t *testing.T) {
 		t.Fatalf("restored content mismatch: %q", string(restored))
 	}
 }
-
-func TestCalculatorExpression(t *testing.T) {
-	calc := &Calculator{}
-	out, err := calc.Execute(context.Background(), `{"expression":"(10 + 5) * 2 - 3^2"}`)
-	if err != nil {
-		t.Fatalf("Calculator expression failed: %v", err)
-	}
-	if out != "21" {
-		t.Fatalf("expected 21, got %s", out)
-	}
-}

@@ -236,20 +236,76 @@ func (m *Message) openAIMessage(stripImages bool) map[string]interface{} {
 	return msg
 }
 
+// attachCacheControl 为单条 OpenAI 格式消息的尾部内容附加 cache_control ephemeral 断点。
+func attachCacheControl(m map[string]interface{}) bool {
+	if m == nil {
+		return false
+	}
+	ephemeral := map[string]string{"type": "ephemeral"}
+	switch content := m["content"].(type) {
+	case string:
+		if content == "" {
+			return false
+		}
+		m["content"] = []map[string]interface{}{
+			{
+				"type":          "text",
+				"text":          content,
+				"cache_control": ephemeral,
+			},
+		}
+		return true
+	case []contentPart:
+		if len(content) == 0 {
+			return false
+		}
+		parts := make([]map[string]interface{}, 0, len(content))
+		for i, p := range content {
+			pm := map[string]interface{}{"type": p.Type}
+			if p.Text != "" {
+				pm["text"] = p.Text
+			}
+			if p.ImageURL != nil {
+				pm["image_url"] = p.ImageURL
+			}
+			if i == len(content)-1 {
+				pm["cache_control"] = ephemeral
+			}
+			parts = append(parts, pm)
+		}
+		m["content"] = parts
+		return true
+	case []map[string]interface{}:
+		if len(content) == 0 {
+			return false
+		}
+		content[len(content)-1]["cache_control"] = ephemeral
+		return true
+	default:
+		return false
+	}
+}
+
 // buildOpenAIMessages 把 Agent 的消息列表转成 OpenAI 请求格式。
+// 开启 EnablePromptCache 时附加双断点：静态 system（Messages[0]）与滚动历史尾部。
 func (a *Agent) buildOpenAIMessages(stripImages bool) []interface{} {
 	out := make([]interface{}, 0, len(a.Messages))
+	raw := make([]map[string]interface{}, 0, len(a.Messages))
 	for i := range a.Messages {
 		m := a.Messages[i].openAIMessage(stripImages)
 		if i == 0 && a.EnablePromptCache && a.Messages[i].Role == "system" {
-			m["content"] = []map[string]interface{}{
-				{
-					"type":          "text",
-					"text":          a.Messages[i].Message,
-					"cache_control": map[string]string{"type": "ephemeral"},
-				},
+			attachCacheControl(m)
+		}
+		raw = append(raw, m)
+	}
+	if a.EnablePromptCache && len(raw) > 1 {
+		for idx := len(raw) - 1; idx > 0; idx-- {
+			if attachCacheControl(raw[idx]) {
+				break
 			}
 		}
+	}
+	for _, m := range raw {
 		out = append(out, m)
 	}
 	return out

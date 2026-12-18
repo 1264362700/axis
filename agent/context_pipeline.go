@@ -19,6 +19,8 @@ const (
 	MicroCompactMinBytes = 500
 	// microCompactPrefix 标记消息已被微压缩，避免重复折叠。
 	microCompactPrefix = "[微压缩:"
+	// ragInjectPrefix 标记 RAG 自动检索注入的 system 消息。
+	ragInjectPrefix = "【本地知识库检索结果"
 )
 
 // fitAndSpillToolResult 对超长工具输出做 Spill-to-Disk 落盘：
@@ -98,8 +100,41 @@ func sanitizeScratchFilePart(s string) string {
 	return strings.Trim(b.String(), "_")
 }
 
+// upsertTailSystemMessage 仅在最后一条非 system 消息之后的尾部区间查找含 marker 的 system 消息：
+// 若存在则原地替换（newMsg==nil 时删除），否则在内容与最近一条同标记消息不同时追加到末尾，从而保证历史前缀不变以利于 Prompt Cache。
+func upsertTailSystemMessage(msgs []Message, marker string, newMsg *Message) []Message {
+	lastNonSys := -1
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role != "system" {
+			lastNonSys = i
+			break
+		}
+	}
+	for i := lastNonSys + 1; i < len(msgs); i++ {
+		if msgs[i].Role == "system" && strings.Contains(msgs[i].Message, marker) {
+			if newMsg == nil {
+				return append(msgs[:i], msgs[i+1:]...)
+			}
+			msgs[i] = *newMsg
+			return msgs
+		}
+	}
+	if newMsg == nil {
+		return msgs
+	}
+	for i := lastNonSys; i >= 0; i-- {
+		if msgs[i].Role == "system" && strings.Contains(msgs[i].Message, marker) {
+			if msgs[i].Message == newMsg.Message {
+				return msgs
+			}
+			break
+		}
+	}
+	return append(msgs, *newMsg)
+}
+
 // MicroCompact L1 零成本微压缩：保留 a.Messages[0] 静态系统提示与最近 keepRecent 条消息，
-// 将更早期的大型工具输出原地折叠为简短占位符，减少触发全量 LLM 摘要的频率。
+// 将更早期的大型工具输出与动态上下文（RAG/经验）原地折叠为简短占位符，减少触发全量 LLM 摘要的频率。
 func (a *Agent) MicroCompact(keepRecent int) int {
 	if keepRecent < 0 {
 		keepRecent = 0
@@ -111,15 +146,20 @@ func (a *Agent) MicroCompact(keepRecent int) int {
 	compacted := 0
 	for i := 1; i < cutoff; i++ {
 		m := &a.Messages[i]
-		if m.Role != "tool" {
-			continue
-		}
 		if len(m.Message) <= MicroCompactMinBytes || strings.HasPrefix(m.Message, microCompactPrefix) {
 			continue
 		}
-		origLen := len(m.Message)
-		m.Message = fmt.Sprintf("%s 早期工具输出已折叠，原长 %d 字节]", microCompactPrefix, origLen)
-		compacted++
+		if m.Role == "tool" {
+			origLen := len(m.Message)
+			m.Message = fmt.Sprintf("%s 早期工具输出已折叠，原长 %d 字节]", microCompactPrefix, origLen)
+			compacted++
+			continue
+		}
+		if m.Role == "system" && (strings.Contains(m.Message, experienceMarker) || strings.HasPrefix(m.Message, ragInjectPrefix)) {
+			origLen := len(m.Message)
+			m.Message = fmt.Sprintf("%s 早期动态上下文已折叠，原长 %d 字节]", microCompactPrefix, origLen)
+			compacted++
+		}
 	}
 	return compacted
 }

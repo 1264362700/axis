@@ -12,6 +12,15 @@ import (
 	"github.com/charmbracelet/log"
 )
 
+const (
+	summaryMessagePrefix = "以下是之前对话的摘要：\n"
+	maxSummaryMsgBytes   = 2000
+	summaryMsgHeadBytes  = 1200
+	summaryMsgTailBytes  = 600
+	maxSummaryInputBytes = 24 * 1024
+	minSummaryInputBytes = 4 * 1024
+)
+
 // estimateMessagesTokens 估算消息列表的近似 Token 数（不依赖外部 tokenizer）。
 func estimateMessagesTokens(msgs []Message) int {
 	total := 0
@@ -29,52 +38,184 @@ type Summarizer struct {
 	Agent *Agent
 }
 
-// Summarize 总结一组消息
+// truncHeadTail 按 UTF-8 边界安全截取头部 headBytes 与尾部 tailBytes，中间附省略字节提示。
+func truncHeadTail(s string, headBytes, tailBytes int) string {
+	if headBytes < 0 {
+		headBytes = 0
+	}
+	if tailBytes < 0 {
+		tailBytes = 0
+	}
+	if len(s) <= headBytes+tailBytes {
+		return s
+	}
+	headEnd := headBytes
+	if headEnd > len(s) {
+		headEnd = len(s)
+	}
+	for headEnd > 0 && s[headEnd]&0xC0 == 0x80 {
+		headEnd--
+	}
+
+	tailStart := len(s) - tailBytes
+	if tailStart < headEnd {
+		tailStart = headEnd
+	}
+	for tailStart < len(s) && s[tailStart]&0xC0 == 0x80 {
+		tailStart++
+	}
+	if tailStart <= headEnd {
+		return s
+	}
+	omitted := tailStart - headEnd
+	return fmt.Sprintf("%s\n... [省略 %d 字节] ...\n%s", s[:headEnd], omitted, s[tailStart:])
+}
+
+// formatMessageForSummary 将单条消息格式化为摘要输入文本，并识别旧摘要以便滚动合并。
+func formatMessageForSummary(msg Message) (text string, isPrevSummary bool) {
+	if msg.Role == "system" {
+		if strings.HasPrefix(msg.Message, summaryMessagePrefix) {
+			return strings.TrimSpace(strings.TrimPrefix(msg.Message, summaryMessagePrefix)), true
+		}
+		return "", false
+	}
+
+	var prefix string
+	switch msg.Role {
+	case "user":
+		prefix = "用户"
+	case "assistant":
+		prefix = "助手"
+	case "tool":
+		prefix = "工具结果"
+	default:
+		prefix = msg.Role
+	}
+
+	content := msg.Message
+	if content == "" && len(msg.ToolCalls) > 0 {
+		var names []string
+		for _, tc := range msg.ToolCalls {
+			names = append(names, tc.Function.Name)
+		}
+		content = fmt.Sprintf("调用了工具: %s", strings.Join(names, ", "))
+	}
+	if len(content) > maxSummaryMsgBytes {
+		content = truncHeadTail(content, summaryMsgHeadBytes, summaryMsgTailBytes)
+	}
+	return fmt.Sprintf("%s: %s", prefix, content), false
+}
+
+// chunkSummaryEntries 将格式化后的消息条目按总字节上限切分为若干 chunk。
+func chunkSummaryEntries(entries []string, maxBytes int) []string {
+	if len(entries) == 0 {
+		return nil
+	}
+	if maxBytes <= 0 {
+		return []string{strings.Join(entries, "\n")}
+	}
+	var chunks []string
+	var cur strings.Builder
+	for _, entry := range entries {
+		item := entry
+		if len(item) > maxBytes {
+			item = truncLong(item, maxBytes)
+		}
+		addLen := len(item)
+		if cur.Len() > 0 {
+			addLen++ // "\n"
+		}
+		if cur.Len() > 0 && cur.Len()+addLen > maxBytes {
+			chunks = append(chunks, cur.String())
+			cur.Reset()
+		}
+		if cur.Len() > 0 {
+			cur.WriteByte('\n')
+		}
+		cur.WriteString(item)
+	}
+	if cur.Len() > 0 {
+		chunks = append(chunks, cur.String())
+	}
+	return chunks
+}
+
+func isSummaryContextLengthErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "http 400") ||
+		strings.Contains(msg, "context_length") ||
+		strings.Contains(msg, "maximum context") ||
+		strings.Contains(msg, "too long") ||
+		strings.Contains(msg, "token")
+}
+
+// Summarize 总结一组消息（支持单条截断、旧摘要保留与预算分块滚动摘要）
 func (s *Summarizer) Summarize(ctx context.Context, messages []Message) (string, error) {
 	if len(messages) == 0 {
 		return "", nil
 	}
 
-	// 构建对话历史文本
-	var history strings.Builder
+	var prevParts []string
+	var entries []string
 	for _, msg := range messages {
-		if msg.Role == "system" {
-			continue // 跳过 system 消息
+		text, isPrev := formatMessageForSummary(msg)
+		if text == "" {
+			continue
 		}
-		prefix := ""
-		switch msg.Role {
-		case "user":
-			prefix = "用户"
-		case "assistant":
-			prefix = "助手"
-		case "tool":
-			prefix = "工具结果"
-		default:
-			prefix = msg.Role
+		if isPrev {
+			prevParts = append(prevParts, text)
+		} else {
+			entries = append(entries, text)
 		}
-		content := msg.Message
-		if content == "" && len(msg.ToolCalls) > 0 {
-			// 如果是工具调用，显示函数名
-			var names []string
-			for _, tc := range msg.ToolCalls {
-				names = append(names, tc.Function.Name)
-			}
-			content = fmt.Sprintf("调用了工具: %s", strings.Join(names, ", "))
-		}
-		history.WriteString(fmt.Sprintf("%s: %s\n", prefix, content))
 	}
 
-	if history.Len() == 0 {
-		return "", nil
+	prevSummary := strings.TrimSpace(strings.Join(prevParts, "\n"))
+	if len(prevSummary) > maxSummaryMsgBytes {
+		prevSummary = truncHeadTail(prevSummary, summaryMsgHeadBytes, summaryMsgTailBytes)
+	}
+	if len(entries) == 0 {
+		return prevSummary, nil
 	}
 
-	// 构建摘要请求
-	summaryPrompt := fmt.Sprintf(`请将以下对话历史压缩为简洁摘要，保留关键信息（用户需求、已解决的问题、重要结论、偏好等），去除寒暄和重复内容，用第三人称叙述。摘要应控制在200字以内。
+	chunks := chunkSummaryEntries(entries, maxSummaryInputBytes)
+	rolling := prevSummary
+	for _, chunk := range chunks {
+		summary, err := s.callSummarizeOnce(ctx, rolling, chunk)
+		if err != nil && isSummaryContextLengthErr(err) && len(chunk) > minSummaryInputBytes {
+			halfChunk := truncHeadTail(chunk, len(chunk)/4, len(chunk)/4)
+			summary, err = s.callSummarizeOnce(ctx, rolling, halfChunk)
+		}
+		if err != nil {
+			return "", err
+		}
+		rolling = summary
+	}
+	return rolling, nil
+}
+
+func (s *Summarizer) callSummarizeOnce(ctx context.Context, prevSummary, historyChunk string) (string, error) {
+	var summaryPrompt string
+	if prevSummary != "" {
+		summaryPrompt = fmt.Sprintf(`请将已有历史摘要与新增对话历史合并压缩为简洁的滚动摘要，保留关键信息（用户需求、已解决的问题、重要结论、偏好等），去除寒暄和重复内容，用第三人称叙述。摘要应控制在200字以内。
+
+已有历史摘要：
+%s
+
+新增对话历史：
+%s
+
+合并摘要：`, prevSummary, historyChunk)
+	} else {
+		summaryPrompt = fmt.Sprintf(`请将以下对话历史压缩为简洁摘要，保留关键信息（用户需求、已解决的问题、重要结论、偏好等），去除寒暄和重复内容，用第三人称叙述。摘要应控制在200字以内。
 
 对话历史：
 %s
 
-摘要：`, history.String())
+摘要：`, historyChunk)
+	}
 
 	targetModel := s.Agent.Model
 	targetBaseURL := s.Agent.BaseUrl
@@ -194,7 +335,7 @@ func (a *Agent) TrimWithSummary(ctx context.Context) error {
 	// 构建新消息列表：system + 摘要 system + 保留的最近消息
 	summaryMsg := Message{
 		Role:    "system",
-		Message: fmt.Sprintf("以下是之前对话的摘要：\n%s", summary),
+		Message: summaryMessagePrefix + summary,
 	}
 
 	newMessages := []Message{a.Messages[0], summaryMsg}

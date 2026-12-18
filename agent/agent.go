@@ -22,8 +22,13 @@ const (
 	PermissionReadOnly = "readonly"
 	// PermissionAsk 默认模式：高风险工具需人工确认（支持会话级白名单）。
 	PermissionAsk = "ask"
+	// PermissionFast 快速审查模式：首次非高危 L1 操作确认一次，批准后本会话自动放行全部 L1；L2 仍逐次审批。
+	PermissionFast = "fast"
 	// PermissionAuto 自动模式：高风险工具自动放行。
 	PermissionAuto = "auto"
+
+	// ScopeFastL1 会话级“全部非高危(L1)放行”白名单标识。
+	ScopeFastL1 = "*:L1_ELEVATED"
 )
 
 type Agent struct {
@@ -168,6 +173,7 @@ type Agent struct {
 
 	// 权限与会话级白名单
 	permMu         sync.RWMutex
+	confirmMu      sync.Mutex
 	PermissionMode string
 	sessionAllowed map[string]bool
 
@@ -186,6 +192,7 @@ type Agent struct {
 	defaultAPIKey       string
 	usingCustomEndpoint bool
 	modelEndpoints      map[string]ModelEndpoint
+	modelStorePath      string
 
 	// runMu 串行化 Run/RunStream，保护 Messages 和会话切换。
 	runMu sync.Mutex
@@ -1111,10 +1118,10 @@ func NewAgent() *Agent {
 	return ag
 }
 
-// SetPermissionMode 切换权限模式（readonly / ask / auto）。
+// SetPermissionMode 切换权限模式（readonly / ask / fast / auto）。
 func (a *Agent) SetPermissionMode(mode string) error {
 	switch mode {
-	case PermissionReadOnly, PermissionAsk, PermissionAuto:
+	case PermissionReadOnly, PermissionAsk, PermissionFast, PermissionAuto:
 	default:
 		return fmt.Errorf("无效权限模式: %s", mode)
 	}
@@ -1145,6 +1152,16 @@ func (a *Agent) AllowToolForSession(name string) {
 	}
 	a.sessionAllowed[name] = true
 	a.permMu.Unlock()
+}
+
+// GrantFastL1ForSession 在当前会话一键放行全部 L1_ELEVATED 非高危操作（L2 极高危仍逐次审批）。
+func (a *Agent) GrantFastL1ForSession() {
+	a.AllowToolForSession(ScopeFastL1)
+}
+
+// IsFastL1Granted 返回当前会话是否已解锁“全部非高危(L1)放行”。
+func (a *Agent) IsFastL1Granted() bool {
+	return a.isSessionAllowed(ScopeFastL1)
 }
 
 func (a *Agent) isSessionAllowed(name string) bool {

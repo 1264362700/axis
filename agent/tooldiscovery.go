@@ -155,13 +155,13 @@ var _ tool.Tool = (*SearchToolsTool)(nil)
 func (s *SearchToolsTool) Definition() tool.ToolDefinition {
 	return tool.ToolDefinition{
 		Name:        "search_tools",
-		Description: "按关键词搜索并动态解锁未在默认列表中的扩展工具（如 git、天气、HTTP、MCP 或子智能体工具），解锁后即可在下一步直接调用。",
+		Description: "按关键词搜索并动态解锁未在默认列表中的扩展工具（如 git、HTTP、MCP 或子智能体工具），解锁后即可在下一步直接调用。",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"query": map[string]any{
 					"type":        "string",
-					"description": "需要查找的工具能力关键词（如 git、weather、http、search、pipeline 等）",
+					"description": "需要查找的工具能力关键词（如 git、http、search、move、pipeline 等）",
 				},
 				"limit": map[string]any{
 					"type":        "integer",

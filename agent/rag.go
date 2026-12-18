@@ -473,7 +473,7 @@ func (r *RAGStore) Search(ctx context.Context, query string, topK int) ([]Docume
 	return out, outScores, nil
 }
 
-// RetrieveAndInject 检索并把结果以 system 消息形式注入最合适的位置。
+// RetrieveAndInject 检索并把结果以 system 消息形式追加到当前尾部（保持历史前缀不变以利于 Prompt Cache）。
 // 返回注入的 chunk 数（0 表示未注入）。
 func (a *Agent) RetrieveAndInject(ctx context.Context, query string) int {
 	if a.RAGStore == nil || len(a.RAGStore.Chunks) == 0 {
@@ -488,33 +488,13 @@ func (a *Agent) RetrieveAndInject(ctx context.Context, query string) int {
 		return 0
 	}
 	var b strings.Builder
-	b.WriteString("【本地知识库检索结果，请优先参考以下内容回答，并标注来源】\n")
+	b.WriteString(ragInjectPrefix)
+	b.WriteString("，请优先参考以下内容回答，并标注来源】\n")
 	for i, c := range chunks {
 		fmt.Fprintf(&b, "\n--- 来源 %d：%s（相关度 %.3f）---\n%s\n", i+1, c.Source, scores[i], c.Text)
 	}
 	ragMsg := Message{Role: "system", Message: b.String()}
-
-	// 找插入点：system 之后、第一条 user 之前；已有 RAG 消息则替换
-	insertAt := 1
-	existing := -1
-	for i, m := range a.Messages {
-		if strings.HasPrefix(m.Message, "【本地知识库检索结果") {
-			existing = i
-			break
-		}
-		if m.Role == "user" {
-			insertAt = i
-			break
-		}
-		insertAt = i + 1
-	}
-	if existing >= 0 {
-		a.Messages[existing] = ragMsg
-	} else {
-		a.Messages = append(a.Messages, Message{})
-		copy(a.Messages[insertAt+1:], a.Messages[insertAt:])
-		a.Messages[insertAt] = ragMsg
-	}
+	a.Messages = upsertTailSystemMessage(a.Messages, ragInjectPrefix, &ragMsg)
 	log.Info("RAG 检索完成", "chunks", len(chunks))
 	for i, c := range chunks {
 		log.Info("  RAG 命中", "rank", i+1, "source", c.Source, "score", scores[i])

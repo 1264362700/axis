@@ -78,6 +78,87 @@ func EvaluateToolPolicy(workDir string, call ToolCall, customRisky map[string]bo
 			ScopeKey:          name + ":workspace",
 		}
 
+	case "move_file":
+		src := strArg(args, "source")
+		dst := strArg(args, "destination")
+		if isForbiddenCredentialPath(src) || isForbiddenCredentialPath(dst) {
+			return PolicyDecision{
+				Tier:   RiskL3Forbidden,
+				Reason: "禁止移动或覆盖私钥及核心系统凭据路径",
+			}
+		}
+		if (src != "" && !isInsideWorkDir(workDir, src)) || (dst != "" && !isInsideWorkDir(workDir, dst)) {
+			return PolicyDecision{
+				Tier:   RiskL2Critical,
+				Reason: "跨出工作区边界移动或重命名文件，需强制逐次审批",
+			}
+		}
+		return PolicyDecision{
+			Tier:              RiskL1Elevated,
+			Reason:            "工作区内文件移动/重命名",
+			AllowSessionTrust: true,
+			ScopeKey:          "move_file:workspace",
+		}
+
+	case "copy_file":
+		src := strArg(args, "source")
+		dst := strArg(args, "destination")
+		if isForbiddenCredentialPath(src) || isForbiddenCredentialPath(dst) {
+			return PolicyDecision{
+				Tier:   RiskL3Forbidden,
+				Reason: "禁止复制私钥或核心系统凭据路径",
+			}
+		}
+		if isSensitiveEnvOrSecretFile(src) || (dst != "" && !isInsideWorkDir(workDir, dst)) {
+			return PolicyDecision{
+				Tier:   RiskL2Critical,
+				Reason: "复制敏感环境变量文件或向工作区外复制，需强制逐次审批",
+			}
+		}
+		return PolicyDecision{
+			Tier:              RiskL1Elevated,
+			Reason:            "工作区内文件复制",
+			AllowSessionTrust: true,
+			ScopeKey:          "copy_file:workspace",
+		}
+
+	case "multi_edit":
+		paths := multiEditPaths(args)
+		for _, p := range paths {
+			if isForbiddenCredentialPath(p) {
+				return PolicyDecision{
+					Tier:   RiskL3Forbidden,
+					Reason: "禁止批量修改私钥或核心系统凭据路径",
+				}
+			}
+		}
+		for _, p := range paths {
+			if p != "" && !isInsideWorkDir(workDir, p) {
+				return PolicyDecision{
+					Tier:   RiskL2Critical,
+					Reason: "批量编辑包含工作区以外的文件，需强制逐次审批",
+				}
+			}
+		}
+		return PolicyDecision{
+			Tier:              RiskL1Elevated,
+			Reason:            "工作区内跨文件批量编辑",
+			AllowSessionTrust: true,
+			ScopeKey:          "multi_edit:workspace",
+		}
+
+	case "http_request":
+		method := strings.ToUpper(strings.TrimSpace(strArg(args, "method")))
+		if method == "" || method == "GET" || method == "HEAD" || method == "OPTIONS" {
+			return PolicyDecision{Tier: RiskL0Safe, Reason: "只读 HTTP 请求"}
+		}
+		return PolicyDecision{
+			Tier:              RiskL1Elevated,
+			Reason:            "发起带副作用的 HTTP 请求: " + method,
+			AllowSessionTrust: true,
+			ScopeKey:          "http_request:write",
+		}
+
 	case "delete_file":
 		p := strArg(args, "path")
 		if isForbiddenCredentialPath(p) {
@@ -216,6 +297,30 @@ func strArg(m map[string]interface{}, key string) string {
 	}
 	s, _ := v.(string)
 	return s
+}
+
+func multiEditPaths(args map[string]interface{}) []string {
+	if args == nil {
+		return nil
+	}
+	rawFiles, ok := args["files"].([]interface{})
+	if !ok || len(rawFiles) == 0 {
+		if p := strArg(args, "path"); p != "" {
+			return []string{p}
+		}
+		return nil
+	}
+	out := make([]string, 0, len(rawFiles))
+	for _, item := range rawFiles {
+		m, ok := item.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if p := strArg(m, "path"); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func isInsideWorkDir(workDir, p string) bool {

@@ -41,8 +41,8 @@ type ToolCache struct {
 
 var defaultNonCacheableTools = []string{
 	"Time",
-	"weather",
 	"http_get",
+	"http_request",
 	"search",
 	"update_steps",
 	"remember_lesson",

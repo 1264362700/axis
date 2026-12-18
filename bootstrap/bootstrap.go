@@ -99,6 +99,9 @@ func NewAgent(ctx context.Context, opts Options) (*agent2.Agent, error) {
 
 	ag := agent2.NewAgent()
 	ag.Profile = profile
+	if err := ag.EnableModelStore(""); err != nil {
+		log.Warn("模型持久化配置加载失败，将仅使用环境变量模型配置", "err", err)
+	}
 	if opts.WorkDir != "" {
 		ag.WorkDir = opts.WorkDir
 	}
@@ -190,13 +193,14 @@ func NewAgent(ctx context.Context, opts Options) (*agent2.Agent, error) {
 	}
 
 	standardTools := []tool.Tool{
-		&plugins.Calculator{},
 		&plugins.Time{},
-		&plugins.Weather{},
 		&plugins.ListDir{FileSandbox: sandbox},
 		&plugins.ReadFile{FileSandbox: sandbox},
 		&plugins.WriteFile{FileSandbox: sandbox},
 		&plugins.EditFile{FileSandbox: sandbox},
+		&plugins.MultiEdit{FileSandbox: sandbox},
+		&plugins.MoveFile{FileSandbox: sandbox},
+		&plugins.CopyFile{FileSandbox: sandbox},
 		&plugins.DeleteFile{FileSandbox: sandbox},
 		&plugins.Mkdir{FileSandbox: sandbox},
 		&plugins.FileInfo{FileSandbox: sandbox},
@@ -207,6 +211,7 @@ func NewAgent(ctx context.Context, opts Options) (*agent2.Agent, error) {
 		agent2.NewExitPlanModeTool(ag),
 		agent2.NewAskUserTool(ag),
 		&plugins.HttpClient{},
+		&plugins.HttpRequest{},
 		&plugins.Search{},
 		runCmd,
 	}
