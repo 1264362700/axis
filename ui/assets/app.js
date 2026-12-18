@@ -575,6 +575,7 @@
             <div class="proc-item-head">
               <span class="proc-icon">${PROC_ICONS[meta.icon] || PROC_ICONS.wrench}</span>
               <span class="proc-label"></span>
+              <span class="proc-brief"></span>
               <span class="proc-dur"></span>
               ${CHEVRON_SVG}
             </div>
@@ -595,28 +596,35 @@
         else if (entry.phase === 'error') { entry.item.classList.add('error'); durEl.textContent = '失败'; }
         else durEl.textContent = fmtStepDur(performance.now() - entry.startedAt);
 
+        const brief = toolBrief(evt.arguments);
+        const briefEl = entry.item.querySelector('.proc-brief');
+        if (briefEl) briefEl.textContent = brief ? `· ${brief}` : '';
+
         const bodyEl = entry.item.querySelector('.proc-detail');
         bodyEl.innerHTML = '';
         if (evt.arguments) {
-          const argPre = document.createElement('div');
-          argPre.textContent = '参数:\n' + formatMaybeJSON(evt.arguments) + '\n';
-          bodyEl.appendChild(argPre);
+          const argLine = document.createElement('div');
+          argLine.textContent = '参数: ' + compactArgs(evt.arguments);
+          bodyEl.appendChild(argLine);
         }
         if (evt.detail) {
-          if (evt.detail.includes('```diff\n')) {
-            const m = evt.detail.match(/```diff\n([\s\S]*?)```/);
+          const detail = String(evt.detail);
+          if (detail.includes('```diff\n')) {
+            const m = detail.match(/```diff\n([\s\S]*?)```/);
             if (m) {
               const header = document.createElement('div');
-              header.textContent = evt.detail.split('```diff')[0];
+              header.textContent = '输出: ' + summarizeOutput(detail.split('```diff')[0], 2, 160).replace(/\n/g, ' ');
               bodyEl.appendChild(header);
+              const diffLines = m[1].replace(/\s+$/, '').split('\n');
               const diffBox = document.createElement('div');
-              diffBox.innerHTML = renderDiffHtml(m[1]);
+              diffBox.innerHTML = renderDiffHtml(diffLines.slice(0, 12).join('\n'))
+                + (diffLines.length > 12 ? `<div class="proc-sub">… 已省略 ${diffLines.length - 12} 行 Diff</div>` : '');
               bodyEl.appendChild(diffBox);
             } else {
-              bodyEl.appendChild(document.createTextNode('输出:\n' + evt.detail));
+              bodyEl.appendChild(document.createTextNode('输出:\n' + summarizeOutput(detail)));
             }
           } else {
-            bodyEl.appendChild(document.createTextNode('输出:\n' + evt.detail));
+            bodyEl.appendChild(document.createTextNode('输出:\n' + summarizeOutput(detail)));
           }
         }
         showProc();
@@ -667,6 +675,42 @@
   }
 
   function formatMaybeJSON(s) { try { return JSON.stringify(JSON.parse(s), null, 2); } catch { return s; } }
+
+  // 过程卡片只给摘要：折叠时靠一句话说明「对谁做了什么」，展开后也不铺开整段参数/输出原文。
+  function toolBrief(args) {
+    if (!args) return '';
+    let obj;
+    try { obj = JSON.parse(args); } catch { return ''; }
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return '';
+    const keys = ['path', 'file', 'file_path', 'command', 'cmd', 'url', 'query', 'pattern', 'dir', 'model', 'name', 'target'];
+    for (const k of keys) {
+      const v = obj[k];
+      if (typeof v === 'string' && v.trim()) return v.trim().replace(/\s+/g, ' ').slice(0, 48);
+    }
+    return '';
+  }
+
+  // 参数压成一行 key=value，最多 3 项，单值截断，避免展开后满屏 JSON。
+  function compactArgs(s) {
+    let obj;
+    try { obj = JSON.parse(s); } catch { return String(s).replace(/\s+/g, ' ').slice(0, 120); }
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return String(s).replace(/\s+/g, ' ').slice(0, 120);
+    const pairs = Object.entries(obj).map(([k, v]) => {
+      const raw = (v !== null && typeof v === 'object') ? JSON.stringify(v) : String(v);
+      return `${k}=${raw.length > 60 ? raw.slice(0, 60) + '…' : raw}`;
+    });
+    const shown = pairs.slice(0, 3).join(' · ');
+    return pairs.length > 3 ? `${shown} · …(共 ${pairs.length} 项)` : shown;
+  }
+
+  // 输出只留前若干行/字符，其余折叠为一行省略提示。
+  function summarizeOutput(text, maxLines = 6, maxChars = 600) {
+    const lines = String(text == null ? '' : text).replace(/\s+$/, '').split('\n');
+    let clipped = lines.slice(0, maxLines).join('\n');
+    if (clipped.length > maxChars) clipped = clipped.slice(0, maxChars) + '…';
+    const omitted = lines.length - maxLines;
+    return clipped + (omitted > 0 ? `\n… 已省略 ${omitted} 行` : '');
+  }
 
   $('chatContainer').addEventListener('click', async (e) => {
     const btn = e.target.closest('.code-copy');
@@ -1071,9 +1115,12 @@
 
   // 模型配置面板：查看端点、添加自定义模型（名称 / Base URL / API Key）、切换与移除
   const Models = {
-    data: { current: '', models: [], endpoints: [] },
+    data: { current: '', models: [], endpoints: [], remote: [], filter: '' },
     apply(data) {
-      this.data = { current: data.current || '', models: data.models || [], endpoints: data.endpoints || [] };
+      // 远端模型列表由 /api/models/remote 单独维护，本地增删接口的响应不含该字段，需保留。
+      const remote = this.data.remote || [];
+      const filter = this.data.filter || '';
+      this.data = { current: data.current || '', models: data.models || [], endpoints: data.endpoints || [], remote, filter };
       state.currentModel = this.data.current;
       state.models = this.data.models;
       renderModelList();
@@ -1088,7 +1135,7 @@
     },
     render() {
       const el = $('wb-models'); if (!el) return;
-      const { current, models, endpoints } = this.data;
+      const { current, models, endpoints, remote } = this.data;
       const epMap = new Map((endpoints || []).map((e) => [e.model, e]));
       const list = models.map((m) => {
         const ep = epMap.get(m) || {};
@@ -1106,11 +1153,22 @@
           </div>`}
         </div>`;
       }).join('') || '<div class="pane-sub">暂无可用模型</div>';
+      const remoteBlock = (remote && remote.length) ? `
+        <div class="model-remote">
+          <div class="section-title">服务端模型列表（共 ${remote.length} 个）</div>
+          <div class="pane-sub">来自当前端点的 <code>GET /v1/models</code>，点击「添加」即可加入可选模型，复用默认端点与密钥。</div>
+          <input type="text" id="modelRemoteFilter" placeholder="按模型 ID 筛选" autocomplete="off" spellcheck="false" value="${escapeHtml(this.data.filter || '')}">
+          <div class="model-cards" id="modelRemoteCards"></div>
+        </div>` : '';
       el.innerHTML = `
         <div class="pane-toolbar"><div><div class="section-title">模型配置</div>
           <div class="pane-sub">当前模型：<code>${escapeHtml(current || '未配置')}</code> · 自定义端点仅保存在当前运行进程</div></div>
-          <button class="ghost-btn" id="btnModelsRefresh" type="button">刷新</button></div>
+          <div class="model-toolbar-actions">
+            <button class="ghost-btn" id="btnModelsFetch" type="button">获取服务端模型</button>
+            <button class="ghost-btn" id="btnModelsRefresh" type="button">刷新</button>
+          </div></div>
         <div class="model-cards">${list}</div>
+        ${remoteBlock}
         <div class="model-add">
           <div class="section-title">添加模型</div>
           <input type="text" id="modelAddName" placeholder="模型名称，如 deepseek-chat" autocomplete="off" spellcheck="false">
@@ -1123,7 +1181,14 @@
         </div>`;
       el.onclick = async (e) => {
         if (e.target.id === 'btnModelsRefresh') { this.load(); return; }
+        if (e.target.id === 'btnModelsFetch') { await this.fetchRemote(); return; }
         if (e.target.id === 'btnAddModel') { await this.add(); return; }
+        const addRemoteBtn = e.target.closest('[data-model-fetch-add]');
+        if (addRemoteBtn) {
+          const item = (this.data.remote || [])[Number(addRemoteBtn.dataset.modelFetchAdd)];
+          if (item) await this.addRemote(item.id);
+          return;
+        }
         const useBtn = e.target.closest('[data-model-use]');
         if (useBtn) { await switchModel(useBtn.dataset.modelUse); await this.load(); return; }
         const rmBtn = e.target.closest('[data-model-rm]');
@@ -1136,6 +1201,53 @@
       };
       const nameInput = $('modelAddName');
       if (nameInput) nameInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); this.add(); } });
+      const filterInput = $('modelRemoteFilter');
+      if (filterInput) filterInput.addEventListener('input', (e) => { this.data.filter = e.target.value || ''; this.renderRemoteCards(); });
+      this.renderRemoteCards();
+    },
+    // 只重绘远端列表卡片，避免筛选输入时整页重绘导致输入框失焦。
+    renderRemoteCards() {
+      const box = $('modelRemoteCards'); if (!box) return;
+      const remote = this.data.remote || [];
+      const filter = (this.data.filter || '').trim().toLowerCase();
+      const matched = remote.map((m, idx) => ({ m, idx })).filter(({ m }) => !filter || (m.id || '').toLowerCase().includes(filter));
+      const shown = matched.slice(0, 60);
+      const local = new Set(this.data.models || []);
+      box.innerHTML = shown.map(({ m, idx }) => {
+        const added = local.has(m.id);
+        return `<div class="model-card">
+          <div class="model-card-head">
+            <span class="model-card-name">${escapeHtml(m.id)}</span>
+            <span class="model-badges">${added ? '<span class="model-badge ok">已添加</span>' : ''}${m.owned_by ? `<span class="model-badge">${escapeHtml(m.owned_by)}</span>` : ''}</span>
+          </div>
+          ${(m.name && m.name !== m.id) ? `<div class="model-card-url">${escapeHtml(m.name)}</div>` : ''}
+          ${added ? '' : `<div class="model-card-actions"><button class="ghost-btn mini" data-model-fetch-add="${idx}" type="button">添加</button></div>`}
+        </div>`;
+      }).join('') || '<div class="pane-sub">没有匹配的模型</div>';
+      if (matched.length > shown.length) {
+        box.insertAdjacentHTML('beforeend', `<div class="pane-sub">仅显示前 ${shown.length} 个，共匹配 ${matched.length} 个，可输入关键词继续筛选</div>`);
+      }
+    },
+    async fetchRemote() {
+      const btn = $('btnModelsFetch');
+      if (btn) { btn.disabled = true; btn.textContent = '获取中…'; }
+      try {
+        const data = await apiJSON('/api/models/remote');
+        this.data.remote = data.models || [];
+        this.data.filter = '';
+        this.render();
+        toast(`获取到 ${this.data.remote.length} 个服务端模型`, 'success');
+      } catch (e) {
+        toast('获取服务端模型失败: ' + e.message, 'error');
+        if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = '获取服务端模型'; }
+      }
+    },
+    async addRemote(model) {
+      try {
+        const data = await apiJSON('/api/models/add', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model }) });
+        this.apply(data); this.render();
+        toast(`已添加模型：${model}（点击「设为当前」启用）`, 'success');
+      } catch (err) { toast('添加失败: ' + err.message, 'error'); }
     },
     async add() {
       const model = (($('modelAddName') && $('modelAddName').value) || '').trim();

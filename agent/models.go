@@ -1,8 +1,13 @@
 package agent
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"strings"
+	"time"
 )
 
 // ModelEndpoint 描述一个可用模型及其可选自定义端点配置。
@@ -221,4 +226,125 @@ func (a *Agent) GetModelEndpoints() []ModelEndpoint {
 		})
 	}
 	return out
+}
+
+// RemoteModel 描述从上游 OpenAI 兼容 /v1/models 接口拉取的模型条目。
+type RemoteModel struct {
+	ID      string `json:"id"`
+	Name    string `json:"name,omitempty"`
+	OwnedBy string `json:"owned_by,omitempty"`
+}
+
+const (
+	remoteModelsTimeout = 15 * time.Second
+	maxRemoteModels     = 1000
+)
+
+// FetchRemoteModels 从当前生效端点拉取上游可用模型列表（GET /v1/models）。
+// 纯 Go API：只返回结构化结果与脱敏错误，不做任何端侧协议转换。
+func (a *Agent) FetchRemoteModels(ctx context.Context) ([]RemoteModel, error) {
+	// 取当前生效端点快照（可能已被 AddModel/SetModel 切到自定义端点），避免与 runMu 内的写竞争。
+	a.runMu.Lock()
+	baseURL, apiKey := a.BaseUrl, a.ApiKey
+	a.runMu.Unlock()
+	baseURL = strings.TrimSpace(baseURL)
+	if baseURL == "" {
+		return nil, fmt.Errorf("未配置 BASE_URL，无法获取模型列表")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, remoteModelsTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, buildOpenAIEndpoint(baseURL, "/v1/models"), nil)
+	if err != nil {
+		return nil, &transportError{Msg: formatFriendlyTransportError(err), Raw: err}
+	}
+	req.Header.Set("Accept", "application/json")
+	if key := strings.TrimSpace(apiKey); key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+
+	resp, err := a.httpClient().Do(req)
+	if err != nil {
+		return nil, &transportError{Msg: formatFriendlyTransportError(err), Raw: err}
+	}
+	defer resp.Body.Close()
+
+	// 限制读取上限，避免异常上游返回超大响应体打爆内存。
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, &transportError{Msg: formatFriendlyTransportError(err), Raw: err}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		rawMsg := strings.TrimSpace(string(raw))
+		if rawMsg == "" {
+			rawMsg = resp.Status
+		}
+		safeMsg := redactAPIKey(rawMsg, apiKey)
+		return nil, &apiError{
+			StatusCode: resp.StatusCode,
+			Msg:        formatFriendlyAPIError(resp.StatusCode, safeMsg),
+			RawMsg:     safeMsg,
+		}
+	}
+
+	items, err := parseRemoteModelsResponse(raw)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]RemoteModel, 0, len(items))
+	seen := make(map[string]bool, len(items))
+	for _, it := range items {
+		id := strings.TrimSpace(it.ID)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, RemoteModel{
+			ID:      id,
+			Name:    strings.TrimSpace(it.Name),
+			OwnedBy: strings.TrimSpace(it.OwnedBy),
+		})
+		if len(out) >= maxRemoteModels {
+			break
+		}
+	}
+	return out, nil
+}
+
+// parseRemoteModelsResponse 兼容三种响应形态：{"data":[...]}、{"models":[...]} 与顶层数组。
+func parseRemoteModelsResponse(raw []byte) ([]RemoteModel, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return nil, fmt.Errorf("模型列表接口返回空响应")
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var items []RemoteModel
+		if err := json.Unmarshal(raw, &items); err != nil {
+			return nil, fmt.Errorf("解析模型列表失败：响应格式不符合 OpenAI 兼容规范")
+		}
+		return items, nil
+	}
+	var envelope struct {
+		Data   []RemoteModel `json:"data"`
+		Models []RemoteModel `json:"models"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return nil, fmt.Errorf("解析模型列表失败：响应格式不符合 OpenAI 兼容规范")
+	}
+	if len(envelope.Data) > 0 {
+		return envelope.Data, nil
+	}
+	return envelope.Models, nil
+}
+
+// redactAPIKey 避免上游错误正文把 API Key 明文回显到前端与日志。
+func redactAPIKey(s, key string) string {
+	key = strings.TrimSpace(key)
+	if key == "" || s == "" {
+		return s
+	}
+	return strings.ReplaceAll(s, key, "***MASKED***")
 }

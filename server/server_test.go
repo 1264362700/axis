@@ -399,3 +399,54 @@ func TestSessionRenameArchiveAndAutoTitle(t *testing.T) {
 		t.Fatalf("empty rename should be 400, got %d", rec.Code)
 	}
 }
+
+func TestRemoteModelsEndpoint(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer sk-test" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"remote-a","owned_by":"vendor"},{"id":"remote-b"}]}`))
+	}))
+	defer upstream.Close()
+
+	ag := agent2.NewAgent()
+	ag.BaseUrl, ag.ApiKey, ag.Model = upstream.URL, "sk-test", "remote-a"
+	h := New(ag, "web").Handler()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/models/remote", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/models/remote returned %d: %s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Models  []agent2.RemoteModel `json:"models"`
+		Current string               `json:"current"`
+		Local   []string             `json:"local"`
+		Count   int                  `json:"count"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("invalid json: %v", err)
+	}
+	if body.Count != 2 || len(body.Models) != 2 || body.Models[0].ID != "remote-a" || body.Current != "remote-a" {
+		t.Fatalf("unexpected payload: %+v", body)
+	}
+
+	// 上游不支持 /v1/models 时应返回 502 与脱敏友好错误，不影响本地模型配置。
+	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer failing.Close()
+	ag.BaseUrl = failing.URL
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/models/remote", nil))
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 for failing upstream, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"error"`) || strings.Contains(rec.Body.String(), "sk-test") {
+		t.Fatalf("expected redacted error payload, got %s", rec.Body.String())
+	}
+}

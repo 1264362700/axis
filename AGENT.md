@@ -41,7 +41,7 @@
 | **并发、模式与任务** | `control.go`, `events.go`, `taskruntime.go`, `mode.go`, `askuser.go`, `hooks.go` | 独立锁排队/插话、带 panic 隔离 `EventBus`、后台进程 `TaskManager`、`Plan/Execute` 状态机、`ask_user_question`、声明式 `hooks.json` 引擎 |
 | **记忆、知识与演进** | `memory.go`, `rag.go`, `experience.go`, `skills.go`, `agentmd.go` | 路径安全会话持久化（`MemoryStore`）、并发安全 `RAGStore`（Embedding/TF-IDF）、跨会话避坑经验（`ExperienceStore`）、渐进式 `SkillRegistry`、分层 `AGENT.md` |
 | **多智能体与编排** | `multiagent.go`, `worktree.go`, `pipeline.go` | 同步/异步子智能体派发（支持 `git worktree` 隔离分支）与有向无环图质检流水线（`RunPipeline`，支持审稿打回自动返工） |
-| **多模型路由与容灾** | `router.go`, `models.go` | 多模型端点映射（`ModelEndpoint`）、健康探测、冷却熔断与自动故障转移（`ModelRouter` / `EnableModelFailover`） |
+| **多模型路由与容灾** | `router.go`, `models.go` | 多模型端点映射（`ModelEndpoint`）、健康探测、冷却熔断与自动故障转移（`ModelRouter` / `EnableModelFailover`）；`FetchRemoteModels` 按 OpenAI 兼容 `GET /v1/models` 拉取上游可用模型列表 |
 | **四级风控与审计** | `policy.go`, `audit.go` | 四级风险判定（`L0_SAFE` ~ `L3_FORBIDDEN`）+ 三种权限模式，密钥自动脱敏与 5MB 轮转 `audit.jsonl` |
 | **稳定性与可观测** | `checkpoint.go`, `dryrun.go`, `toolcache.go`, `tooldiscovery.go`, `metrics.go`, `trace.go`, `mcp.go` | 时间旅行快照/回退/分叉/Diff；预演沙箱（`DryRunManager`，`CommitStaged` 受只读与 L3 保护）；L0 缓存；按需工具发现；指标与轨迹；MCP 客户端（`Agent.Close()` 优雅回收） |
 
@@ -95,7 +95,7 @@ Core 通过统一事件总线与决策/环境回调将交互权交给上层或�
   - **对话与插话队列**：`POST /api/chat/stream`、`POST/DELETE /api/chat/queue`
   - **审批与上传**：`POST /api/confirm`、`POST /api/upload`
   - **元信息与可观测**：`GET /api/meta`、`GET /api/metrics`、`GET /api/health/models`、`GET /api/cache/stats`、`DELETE /api/cache`
-  - **模型、权限、工具与 Prompt**：`GET/POST /api/models`、`GET/POST /api/permissions`、`GET /api/tools`、`GET/POST /api/prompt`
+  - **模型、权限、工具与 Prompt**：`GET/POST /api/models`、`GET /api/models/remote`（拉取上游 `/v1/models` 模型列表）、`GET/POST /api/permissions`、`GET /api/tools`、`GET/POST /api/prompt`
   - **会话管理**：`GET/POST/DELETE /api/sessions`、`GET /api/sessions/{id}/messages`、`POST /api/sessions/switch`、`POST /api/sessions/rollback`
   - **文件系统视图**：`GET /api/fs/tree`、`GET /api/fs/files`、`GET /api/fs/read`、`GET /api/fs/diff`
   - **RAG 与经验库**：`GET /api/rag/status`、`POST /api/rag/dir`、`GET/POST /api/experiences`、`DELETE /api/experiences/{id}`

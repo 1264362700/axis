@@ -3,9 +3,11 @@ package agent
 import (
 	"agent/tool"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -214,5 +216,143 @@ func TestAddModelCustomURLAndSwitchBack(t *testing.T) {
 	out2, err := a.Run(context.Background(), "hi again")
 	if err != nil || out2 != "from-default" || hitDefault.Load() != 1 {
 		t.Fatalf("expected request to revert to default URL, out=%q err=%v hits=%d", out2, err, hitDefault.Load())
+	}
+}
+
+// newFetchTestAgent 构造指向 mock 上游的 Agent，避免依赖真实环境变量。
+func newFetchTestAgent(baseURL, apiKey string) *Agent {
+	a := NewAgent()
+	a.BaseUrl, a.defaultBaseURL = baseURL, baseURL
+	a.ApiKey, a.defaultAPIKey = apiKey, apiKey
+	return a
+}
+
+func TestFetchRemoteModelsStandardEnvelope(t *testing.T) {
+	var gotPath, gotAuth, gotAccept string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotAuth, gotAccept = r.URL.Path, r.Header.Get("Authorization"), r.Header.Get("Accept")
+		_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"model-a","owned_by":"vendor-a"},{"id":"model-b","name":"Model B"},{"id":"model-a"},{"id":"  "}]}`)
+	}))
+	defer srv.Close()
+
+	a := newFetchTestAgent(srv.URL, "sk-secret-key")
+	models, err := a.FetchRemoteModels(context.Background())
+	if err != nil {
+		t.Fatalf("FetchRemoteModels failed: %v", err)
+	}
+	if gotPath != "/v1/models" || gotAuth != "Bearer sk-secret-key" || gotAccept != "application/json" {
+		t.Fatalf("unexpected request: path=%s auth=%s accept=%s", gotPath, gotAuth, gotAccept)
+	}
+	if len(models) != 2 || models[0].ID != "model-a" || models[1].ID != "model-b" {
+		t.Fatalf("expected deduped ids [model-a model-b], got %+v", models)
+	}
+	if models[0].OwnedBy != "vendor-a" || models[1].Name != "Model B" {
+		t.Fatalf("missing metadata: %+v", models)
+	}
+}
+
+// BASE_URL 已包含 /v1 时不得重复拼接 /v1/v1/models。
+func TestFetchRemoteModelsBaseURLWithV1(t *testing.T) {
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		_, _ = io.WriteString(w, `{"data":[{"id":"m1"}]}`)
+	}))
+	defer srv.Close()
+
+	a := newFetchTestAgent(srv.URL+"/v1", "")
+	if _, err := a.FetchRemoteModels(context.Background()); err != nil {
+		t.Fatalf("FetchRemoteModels failed: %v", err)
+	}
+	if gotPath != "/v1/models" {
+		t.Fatalf("expected /v1/models, got %s", gotPath)
+	}
+}
+
+func TestFetchRemoteModelsCompatShapes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{"models field", `{"models":[{"id":"x"}]}`, "x"},
+		{"top level array", `[{"id":"y"}]`, "y"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			a := newFetchTestAgent(srv.URL, "")
+			models, err := a.FetchRemoteModels(context.Background())
+			if err != nil || len(models) != 1 || models[0].ID != tc.want {
+				t.Fatalf("unexpected result: %+v err=%v", models, err)
+			}
+		})
+	}
+}
+
+func TestFetchRemoteModelsErrorRedaction(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"error":"invalid key sk-secret-key"}`)
+	}))
+	defer srv.Close()
+
+	a := newFetchTestAgent(srv.URL, "sk-secret-key")
+	_, err := a.FetchRemoteModels(context.Background())
+	if err == nil {
+		t.Fatal("expected error for 401")
+	}
+	var apiErr *apiError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected apiError 401, got %v", err)
+	}
+	if strings.Contains(err.Error(), "sk-secret-key") || strings.Contains(apiErr.RawMsg, "sk-secret-key") {
+		t.Fatalf("api key leaked: err=%s raw=%s", err.Error(), apiErr.RawMsg)
+	}
+	if !strings.Contains(apiErr.RawMsg, "***MASKED***") {
+		t.Fatalf("expected masked marker, got %s", apiErr.RawMsg)
+	}
+}
+
+func TestFetchRemoteModelsBadResponses(t *testing.T) {
+	for _, body := range []string{"", "not-json"} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, body)
+		}))
+		a := newFetchTestAgent(srv.URL, "")
+		if _, err := a.FetchRemoteModels(context.Background()); err == nil {
+			t.Fatalf("expected error for body %q", body)
+		}
+		srv.Close()
+	}
+	a := NewAgent()
+	a.BaseUrl, a.defaultBaseURL = "", ""
+	if _, err := a.FetchRemoteModels(context.Background()); err == nil || !strings.Contains(err.Error(), "BASE_URL") {
+		t.Fatalf("expected BASE_URL error, got %v", err)
+	}
+}
+
+func TestFetchRemoteModelsCap(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var sb strings.Builder
+		sb.WriteString(`{"data":[`)
+		for i := 0; i < maxRemoteModels+50; i++ {
+			if i > 0 {
+				sb.WriteString(",")
+			}
+			sb.WriteString(`{"id":"m`)
+			sb.WriteString(strconv.Itoa(i))
+			sb.WriteString(`"}`)
+		}
+		sb.WriteString(`]}`)
+		_, _ = io.WriteString(w, sb.String())
+	}))
+	defer srv.Close()
+	a := newFetchTestAgent(srv.URL, "")
+	models, err := a.FetchRemoteModels(context.Background())
+	if err != nil || len(models) != maxRemoteModels {
+		t.Fatalf("expected cap %d, got len=%d err=%v", maxRemoteModels, len(models), err)
 	}
 }

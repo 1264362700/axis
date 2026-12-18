@@ -138,6 +138,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/models", s.handleModelsSet)
 	mux.HandleFunc("POST /api/models/add", s.handleModelsAdd)
 	mux.HandleFunc("POST /api/models/remove", s.handleModelsRemove)
+	mux.HandleFunc("GET /api/models/remote", s.handleRemoteModels)
 	mux.HandleFunc("GET /api/permissions", s.handlePermissionsGet)
 	mux.HandleFunc("POST /api/permissions", s.handlePermissionsSet)
 	mux.HandleFunc("GET /api/sessions", s.handleListSessions)
@@ -285,6 +286,22 @@ func (s *Server) handleModelsSet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"current": s.agent.Model,
 		"models":  s.agent.GetModels(),
+	})
+}
+
+// handleRemoteModels 从当前生效的上游端点（GET /v1/models）拉取可用模型列表。
+// 仅做协议转换：拉取逻辑由 Core 层 FetchRemoteModels 提供，错误文案已脱敏。
+func (s *Server) handleRemoteModels(w http.ResponseWriter, r *http.Request) {
+	items, err := s.agent.FetchRemoteModels(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"models":  items,
+		"current": s.agent.Model,
+		"local":   s.agent.GetModels(),
+		"count":   len(items),
 	})
 }
 
