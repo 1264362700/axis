@@ -751,3 +751,16 @@ html[data-theme="light"] .center-pane {
 .ws-dir-empty { padding: 22px 12px; text-align: center; font-size: 12px; color: var(--text-muted); }
 .ws-foot { align-items: center; }
 .ws-current { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; font-family: var(--font-mono); font-size: 10.5px; color: var(--text-muted); }
+
+/* ---------- 桌面端无边框外壳适配 ---------- */
+/* 标题栏作为 Wails 无边框窗口的拖拽区；交互控件显式退出拖拽（--wails-draggable 会继承） */
+html[data-platform="desktop"] .titlebar { --wails-draggable: drag; user-select: none; -webkit-user-select: none; }
+html[data-platform="desktop"] .titlebar button,
+html[data-platform="desktop"] .titlebar a,
+html[data-platform="desktop"] .titlebar input,
+html[data-platform="desktop"] .titlebar .no-drag { --wails-draggable: no-drag; }
+/* 无边框窗口在窄宽度下也必须保留窗控按钮，否则无法关闭窗口 */
+html[data-platform="desktop"] .app-window-slot { display: flex; }
+html[data-platform="desktop"] .win-btn { width: 30px; height: 30px; }
+html[data-platform="desktop"] .win-btn svg { display: block; }
+html[data-platform="desktop"] .win-btn.win-close:hover { background: var(--danger); color: #fff; }

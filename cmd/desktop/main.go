@@ -52,11 +52,18 @@ func main() {
 	})
 
 	win := app.Window.NewWithOptions(application.WebviewWindowOptions{
-		Title:           "枢 AXIS",
-		Width:           1180,
-		Height:          780,
-		DevToolsEnabled: true,
-		URL:             url,
+		Title:    "枢 AXIS",
+		Width:    1280,
+		Height:   820,
+		MinWidth: 960,
+		MinHeight: 600,
+		// 无边框：使用页面内的 .titlebar 作为标题栏（含品牌、会话路径与窗控按钮），
+		// 由 ui/assets 里的 --wails-draggable 拖拽区负责移动窗口。
+		Frameless:        true,
+		InitialPosition:  application.WindowCentered,
+		BackgroundColour: application.NewRGB(10, 10, 10),
+		DevToolsEnabled:  true,
+		URL:              url,
 	})
 	// 窗口创建完成后注入宿主引用，之后前端的 window.* / workspace.pick 才可用。
 	host.attach(app, win)

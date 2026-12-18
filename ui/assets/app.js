@@ -1355,6 +1355,13 @@
   const Platform = {
     mode: 'web',
     cap: {},
+    // data-cap / 命令里的能力名是 kebab-case（native-window、host-fs），能力表内部是 camelCase
+    capKey(name) {
+      return String(name || '').replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+    },
+    has(name) {
+      return !!this.cap[this.capKey(name)] || !!this.cap[name];
+    },
     init(mode) {
       this.mode = mode === 'desktop' ? 'desktop' : 'web';
       const app = this.mode === 'desktop';
@@ -1375,7 +1382,7 @@
       $('wsPath').textContent = $('sbWorkdir').textContent || '—';
       document.querySelectorAll('[data-cap]').forEach((el) => {
         const need = (el.dataset.cap || '').split(/\s+/).filter(Boolean);
-        const on = need.every((k) => !!this.cap[k]);
+        const on = need.every((k) => this.has(k));
         el.classList.toggle('cap-off', !on);
         el.setAttribute('aria-hidden', String(!on));
       });
@@ -1387,23 +1394,69 @@
     // 桌面端 ping 返回 {"native":true}，Web 端同样 200 但 native=false，
     // 不再靠 404 猜能力，也不依赖 Wails 注入对象。
     available: false,
-    async probe() {
+    async ping() {
       try {
         const res = await fetch('/api/native/ping', { cache: 'no-store' });
         const data = await res.json().catch(() => ({}));
-        this.available = res.ok && data.native === true;
+        return res.ok && data.native === true;
       } catch (_) {
-        this.available = false;
+        return false;
+      }
+    },
+    async probe() {
+      this.available = await this.ping();
+      // 桌面端页面可能先于 Wails 宿主注入完成加载，未就绪时稍后重试一次，
+      // 避免无边框窗口的窗控按钮一直不出现。
+      if (!this.available && Platform.mode === 'desktop') {
+        await new Promise((r) => setTimeout(r, 250));
+        this.available = await this.ping();
       }
       // 桥就绪后重算能力表，点亮 native-window / host-fs 槽位。
       Platform.init(Platform.mode);
+      if (this.available) this.syncWindowState();
       return this.available;
+    },
+    async syncWindowState() {
+      if (!this.available) return;
+      try {
+        const res = await this.callRaw('window.state');
+        const btn = $('winMaximize');
+        if (res && res.ok && btn) {
+          const max = !!res.maximized;
+          btn.title = max ? '还原' : '最大化';
+          btn.innerHTML = max
+            ? '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"><rect x="2" y="3.5" width="6.5" height="6.5" rx="0.8"/><path d="M4 3.5V2.2a.8.8 0 0 1 .8-.8h5a.8.8 0 0 1 .8.8v5a.8.8 0 0 1-.8.8H8.5"/></svg>'
+            : '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"><rect x="2" y="2" width="8" height="8" rx="0.8"/></svg>';
+        }
+      } catch (_) {}
+    },
+    async callRaw(action) {
+      try {
+        return await apiJSON('/api/native/call', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action }),
+        });
+      } catch (e) {
+        return { ok: false, error: e.message };
+      }
     },
     bind() {
       const map = { winMinimize: 'window.minimize', winMaximize: 'window.maximize', winClose: 'window.close' };
       Object.keys(map).forEach((id) => {
         const el = $(id);
-        if (el) el.addEventListener('click', () => this.call(map[id]));
+        if (el) el.addEventListener('click', async () => {
+          await this.call(map[id]);
+          if (map[id] === 'window.maximize') setTimeout(() => this.syncWindowState(), 60);
+        });
+      });
+      // 无边框窗口：双击标题栏空白处切换最大化 / 还原（与原生标题栏行为一致）
+      const titlebar = document.querySelector('.titlebar');
+      if (titlebar) titlebar.addEventListener('dblclick', async (e) => {
+        if (!this.available) return;
+        if (e.target.closest('button, a, input, .no-drag')) return;
+        await this.call('window.maximize');
+        setTimeout(() => this.syncWindowState(), 60);
       });
       const ws = $('btnSwitchWorkspace');
       if (ws) ws.addEventListener('click', () => WorkspacePicker.open());
@@ -1413,17 +1466,9 @@
         toast('原生能力不可用（需桌面宿主）：' + action, 'info');
         return { ok: false };
       }
-      try {
-        const res = await apiJSON('/api/native/call', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action }),
-        });
-        return res;
-      } catch (e) {
-        toast('宿主调用失败：' + e.message, 'error');
-        return { ok: false };
-      }
+      const res = await this.callRaw(action);
+      if (!res.ok && res.error) toast('宿主调用失败：' + res.error, 'error');
+      return res;
     },
   };
 
@@ -1577,7 +1622,7 @@
       const list = $('cmdList');
       list.innerHTML = this.filtered.length
         ? this.filtered.map((c, i) => {
-            const off = c.cap && !Platform.cap[c.cap];
+            const off = c.cap && !Platform.has(c.cap);
             return `<div class="cmd-item ${i === this.active ? 'active' : ''} ${off ? 'off' : ''}" data-idx="${i}"><span class="cmd-name">${escapeHtml(c.name)}</span><span class="cmd-hint">${escapeHtml(off ? '需桌面端' : (c.hint || ''))}</span></div>`;
           }).join('')
         : '<div class="cmd-empty">没有匹配的命令</div>';
@@ -1587,7 +1632,7 @@
     exec(idx) {
       const c = this.filtered[idx]; if (!c) return;
       this.close();
-      if (c.cap && !Platform.cap[c.cap]) { toast('该命令需要桌面端宿主支持（阶段 4 桥接后可用）', 'info'); return; }
+      if (c.cap && !Platform.has(c.cap)) { toast('该命令需要桌面端宿主支持（阶段 4 桥接后可用）', 'info'); return; }
       try { c.run(); TaskCenter.record(c.name); }
       catch (e) { toast('命令执行失败：' + e.message, 'error'); }
     },

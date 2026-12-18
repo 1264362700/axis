@@ -63,6 +63,11 @@ func (h *desktopHost) Call(action string) (map[string]any, error) {
 			return nil, fmt.Errorf("窗口尚未就绪")
 		}
 		win.Focus()
+	case "window.state":
+		if win == nil {
+			return nil, fmt.Errorf("窗口尚未就绪")
+		}
+		return map[string]any{"ok": true, "maximized": win.IsMaximised()}, nil
 	case "workspace.pick":
 		path, err := pickWorkspace(app, win)
 		if err != nil {
